@@ -1,0 +1,90 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+FOUNDATION_EXPORT NSString * const kFMAStateDir;
+FOUNDATION_EXPORT NSString * const kFMAConfigPath;
+FOUNDATION_EXPORT NSString * const kFMAEventsPath;
+FOUNDATION_EXPORT NSString * const kFMARawLogsPath;
+FOUNDATION_EXPORT NSString * const kFMADaemonPidPath;
+FOUNDATION_EXPORT NSString * const kFMADaemonStatusPath;
+
+FOUNDATION_EXPORT NSString * const kFMABundleIdentifier;
+FOUNDATION_EXPORT NSString * const kFMADarwinConfigChanged;
+FOUNDATION_EXPORT NSString * const kFMADarwinEventPosted;
+FOUNDATION_EXPORT NSString * const kFMADarwinTestNotify;
+
+FOUNDATION_EXPORT NSString * const kFMATrackTypeDevice;
+FOUNDATION_EXPORT NSString * const kFMATrackTypeFriends;
+FOUNDATION_EXPORT NSString * const kFMATrackTypeGeneric;
+
+typedef NS_ENUM(NSInteger, FMASensitivity) {
+    FMASensitivityStrict = 0,
+    FMASensitivityBalanced = 1,
+    FMASensitivitySensitive = 2
+};
+
+@interface FMAConfig : NSObject
+
+@property (nonatomic, copy) NSString *notificationTitle;
+@property (nonatomic, copy) NSString *notificationSubtitle;
+@property (nonatomic, copy) NSString *notificationBody;
+@property (nonatomic, assign) BOOL useSeparateTemplates;
+@property (nonatomic, copy) NSString *deviceTitle;
+@property (nonatomic, copy) NSString *deviceBody;
+@property (nonatomic, copy) NSString *friendsTitle;
+@property (nonatomic, copy) NSString *friendsBody;
+@property (nonatomic, assign) BOOL soundEnabled;
+@property (nonatomic, assign) BOOL timeSensitive;
+@property (nonatomic, assign) BOOL systemAlertFallback;
+@property (nonatomic, assign) FMASensitivity sensitivity;
+@property (nonatomic, assign) NSTimeInterval cooldownSeconds;
+@property (nonatomic, assign) BOOL ignoreSelfFindMy;
+@property (nonatomic, assign) BOOL includeDebugLogs;
+@property (nonatomic, copy) NSArray<NSString *> *extraKeywords;
+
++ (instancetype)defaultConfig;
++ (instancetype)loadFromFile:(NSString *)path;
++ (instancetype)configFromDictionary:(NSDictionary *)dict;
+- (NSDictionary *)toDictionary;
+
+@end
+
+@interface FMADetectionResult : NSObject
+
+@property (nonatomic, assign) BOOL triggered;
+@property (nonatomic, assign) BOOL isRelevantRawLog;
+@property (nonatomic, copy) NSString *trackType;
+@property (nonatomic, copy) NSString *confidence;
+@property (nonatomic, copy) NSString *process;
+@property (nonatomic, copy) NSString *summary;
+@property (nonatomic, copy) NSArray<NSString *> *matchedLines;
+@property (nonatomic, strong) NSDate *timestamp;
+
+@end
+
+@interface FMADetectionEngine : NSObject
+
+@property (nonatomic, strong) FMAConfig *config;
+
+- (instancetype)initWithConfig:(FMAConfig *)config;
+
+- (nullable FMADetectionResult *)processLogEventWithProcess:(NSString *)process
+                                                  subsystem:(nullable NSString *)subsystem
+                                                   category:(nullable NSString *)category
+                                                    message:(nullable NSString *)message
+                                                  timestamp:(nullable NSDate *)timestamp;
+
+- (void)renderNotificationForType:(NSString *)trackType
+                          process:(NSString *)process
+                           detail:(NSString *)detail
+                        timestamp:(NSDate *)timestamp
+                         outTitle:(NSString * _Nonnull * _Nonnull)outTitle
+                      outSubtitle:(NSString * _Nonnull * _Nonnull)outSubtitle
+                          outBody:(NSString * _Nonnull * _Nonnull)outBody;
+
++ (NSString *)displayNameForTrackType:(NSString *)trackType;
+
+@end
+
+NS_ASSUME_NONNULL_END

@@ -1,0 +1,320 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		F10000010000000100000001 /* FindMyAlertApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000100000001 /* FindMyAlertApp.swift */; };
+		F10000020000000100000001 /* TSUtil.m in Sources */ = {isa = PBXBuildFile; fileRef = F20000020000000100000001 /* TSUtil.m */; };
+		F10000030000000100000001 /* SharedConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000030000000100000001 /* SharedConfig.swift */; };
+		F10000040000000100000001 /* AlertEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000040000000100000001 /* AlertEvent.swift */; };
+		F10000050000000100000001 /* NotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000050000000100000001 /* NotificationManager.swift */; };
+		F10000060000000100000001 /* DaemonController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000060000000100000001 /* DaemonController.swift */; };
+		F10000070000000100000001 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000070000000100000001 /* ContentView.swift */; };
+		F10000080000000100000001 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000080000000100000001 /* DashboardView.swift */; };
+		F10000090000000100000001 /* NotificationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000090000000100000001 /* NotificationSettingsView.swift */; };
+		F10000100000000100000001 /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000100000000100000001 /* HistoryView.swift */; };
+		F10000110000000100000001 /* LiveLogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000110000000100000001 /* LiveLogView.swift */; };
+		F10000120000000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20000120000000100000001 /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		F20000000000000100000001 /* FindMyAlert.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FindMyAlert.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F20000010000000100000001 /* FindMyAlertApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindMyAlertApp.swift; sourceTree = "<group>"; };
+		F20000020000000100000001 /* TSUtil.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = TSUtil.m; sourceTree = "<group>"; };
+		F20000030000000100000001 /* SharedConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedConfig.swift; sourceTree = "<group>"; };
+		F20000040000000100000001 /* AlertEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertEvent.swift; sourceTree = "<group>"; };
+		F20000050000000100000001 /* NotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationManager.swift; sourceTree = "<group>"; };
+		F20000060000000100000001 /* DaemonController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonController.swift; sourceTree = "<group>"; };
+		F20000070000000100000001 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		F20000080000000100000001 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
+		F20000090000000100000001 /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
+		F20000100000000100000001 /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryView.swift; sourceTree = "<group>"; };
+		F20000110000000100000001 /* LiveLogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveLogView.swift; sourceTree = "<group>"; };
+		F20000120000000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		F20000130000000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F20000140000000100000001 /* FindMyAlert-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "FindMyAlert-Bridging-Header.h"; sourceTree = "<group>"; };
+		F20000150000000100000001 /* TSUtil.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TSUtil.h; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F30000010000000100000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		F40000000000000100000001 = {
+			isa = PBXGroup;
+			children = (
+				F40000010000000100000001 /* FindMyAlert */,
+				F40000040000000100000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		F40000010000000100000001 /* FindMyAlert */ = {
+			isa = PBXGroup;
+			children = (
+				F20000010000000100000001 /* FindMyAlertApp.swift */,
+				F20000140000000100000001 /* FindMyAlert-Bridging-Header.h */,
+				F20000130000000100000001 /* Info.plist */,
+				F20000120000000100000001 /* Assets.xcassets */,
+				F40000020000000100000001 /* Core */,
+				F40000030000000100000001 /* Views */,
+			);
+			path = FindMyAlert;
+			sourceTree = "<group>";
+		};
+		F40000020000000100000001 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				F20000150000000100000001 /* TSUtil.h */,
+				F20000020000000100000001 /* TSUtil.m */,
+				F20000030000000100000001 /* SharedConfig.swift */,
+				F20000040000000100000001 /* AlertEvent.swift */,
+				F20000050000000100000001 /* NotificationManager.swift */,
+				F20000060000000100000001 /* DaemonController.swift */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		F40000030000000100000001 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				F20000070000000100000001 /* ContentView.swift */,
+				F20000080000000100000001 /* DashboardView.swift */,
+				F20000090000000100000001 /* NotificationSettingsView.swift */,
+				F20000100000000100000001 /* HistoryView.swift */,
+				F20000110000000100000001 /* LiveLogView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		F40000040000000100000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000100000001 /* FindMyAlert.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		F50000010000000100000001 /* FindMyAlert */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F60000020000000100000001 /* Build configuration list for PBXNativeTarget "FindMyAlert" */;
+			buildPhases = (
+				F30000020000000100000001 /* Sources */,
+				F30000010000000100000001 /* Frameworks */,
+				F30000030000000100000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = FindMyAlert;
+			productName = FindMyAlert;
+			productReference = F20000000000000100000001 /* FindMyAlert.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F50000000000000100000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					F50000010000000100000001 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = F60000010000000100000001 /* Build configuration list for PBXProject "FindMyAlert" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				zh_CN,
+				en,
+				Base,
+			);
+			mainGroup = F40000000000000100000001;
+			productRefGroup = F40000040000000100000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				F50000010000000100000001 /* FindMyAlert */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		F30000030000000100000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F10000120000000100000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		F30000020000000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F10000010000000100000001 /* FindMyAlertApp.swift in Sources */,
+				F10000020000000100000001 /* TSUtil.m in Sources */,
+				F10000030000000100000001 /* SharedConfig.swift in Sources */,
+				F10000040000000100000001 /* AlertEvent.swift in Sources */,
+				F10000050000000100000001 /* NotificationManager.swift in Sources */,
+				F10000060000000100000001 /* DaemonController.swift in Sources */,
+				F10000070000000100000001 /* ContentView.swift in Sources */,
+				F10000080000000100000001 /* DashboardView.swift in Sources */,
+				F10000090000000100000001 /* NotificationSettingsView.swift in Sources */,
+				F10000100000000100000001 /* HistoryView.swift in Sources */,
+				F10000110000000100000001 /* LiveLogView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		F70000010000000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		F70000020000000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		F70000030000000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FindMyAlert/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.findmyalert.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "FindMyAlert/FindMyAlert-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F70000040000000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FindMyAlert/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.findmyalert.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "FindMyAlert/FindMyAlert-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		F60000010000000100000001 /* Build configuration list for PBXProject "FindMyAlert" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F70000010000000100000001 /* Debug */,
+				F70000020000000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F60000020000000100000001 /* Build configuration list for PBXNativeTarget "FindMyAlert" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F70000030000000100000001 /* Debug */,
+				F70000040000000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = F50000000000000100000001 /* Project object */;
+}

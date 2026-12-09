@@ -1,0 +1,18 @@
+# Build outputs
+build/
+DerivedData/
+*.tipa
+*.ipa
+*.dSYM
+*.dSYM/
+*.o
+
+# Xcode user data
+xcuserdata/
+*.xcuserdatad/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+
+# macOS
+.DS_Store

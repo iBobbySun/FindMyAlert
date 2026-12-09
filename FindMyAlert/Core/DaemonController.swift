@@ -1,0 +1,260 @@
+import Foundation
+import Combine
+
+final class DaemonController: ObservableObject {
+    static let shared = DaemonController()
+
+    @Published var config: AlertConfig
+    @Published var isRunning: Bool = false
+    @Published var daemonPid: Int = 0
+    @Published var snapshot: DaemonSnapshot? = nil
+    @Published var events: [AlertEvent] = []
+    @Published var rawLogs: [RawLogEntry] = []
+    @Published var roothideStatus: RoothideStatus = .empty
+    @Published var isBusy: Bool = false
+    @Published var actionFeedback: String = ""
+
+    private let workQueue = DispatchQueue(label: "com.findmyalert.app.controller", qos: .userInitiated)
+    private var pollTimer: Timer?
+    private var observerRegistered = false
+
+    private var rootHelperPath: String {
+        Bundle.main.url(forAuxiliaryExecutable: "FindMyAlertRootHelper")?.path
+        ?? Bundle.main.bundlePath + "/FindMyAlertRootHelper"
+    }
+
+    private var daemonBinaryPath: String {
+        Bundle.main.url(forAuxiliaryExecutable: "FindMyAlertDaemon")?.path
+        ?? Bundle.main.bundlePath + "/FindMyAlertDaemon"
+    }
+
+    private init() {
+        self.config = AlertConfig.load()
+        refreshAll()
+        startPolling()
+        registerDarwinObserver()
+    }
+
+    deinit {
+        pollTimer?.invalidate()
+    }
+
+    func registerDarwinObserver() {
+        guard !observerRegistered else { return }
+        observerRegistered = true
+        let observerPtr = Unmanaged.passUnretained(self).toOpaque()
+        fmaRegisterDarwinNotificationObserver(observerPtr, FMAPaths.darwinEventPosted) { _, observer, _, _, _ in
+            let controller = Unmanaged<DaemonController>.fromOpaque(observer).takeUnretainedValue()
+            DispatchQueue.main.async {
+                controller.reloadLogsAndEvents()
+                if let latest = controller.events.first {
+                    NotificationManager.shared.deliverFallbackIfNeeded(forLatestEvent: latest, config: controller.config)
+                }
+            }
+        }
+    }
+
+    func startPolling() {
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.refreshStatusAndLogs()
+        }
+    }
+
+    func saveConfig() {
+        config.save(notifyDaemon: true)
+    }
+
+    func refreshAll() {
+        refreshStatusAndLogs()
+        refreshRoothideStatus()
+    }
+
+    func reloadLogsAndEvents() {
+        workQueue.async {
+            let loadedEvents = AlertEvent.loadAll()
+            let loadedRaw = RawLogEntry.loadRecent()
+            DispatchQueue.main.async {
+                self.events = loadedEvents
+                self.rawLogs = loadedRaw
+            }
+        }
+    }
+
+    func refreshStatusAndLogs() {
+        workQueue.async {
+            var outStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["status"], &outStr, nil)
+            let loadedEvents = AlertEvent.loadAll()
+            let loadedRaw = RawLogEntry.loadRecent()
+
+            var running = false
+            var pid = 0
+            var snap: DaemonSnapshot? = nil
+
+            if rc == 0, let jsonStr = outStr as String?, let data = jsonStr.data(using: .utf8),
+               let resp = try? JSONDecoder().decode(DaemonStatusResponse.self, from: data) {
+                running = resp.running
+                pid = resp.pid
+                snap = resp.snapshot
+            } else {
+                // Fallback direct snapshot read if helper not yet reachable (e.g. simulator)
+                if let snapData = try? Data(contentsOf: URL(fileURLWithPath: FMAPaths.daemonStatusPath)) {
+                    snap = try? JSONDecoder().decode(DaemonSnapshot.self, from: snapData)
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.isRunning = running
+                self.daemonPid = pid
+                self.snapshot = snap
+                self.events = loadedEvents
+                self.rawLogs = loadedRaw
+            }
+        }
+    }
+
+    func startDaemon() {
+        saveConfig()
+        isBusy = true
+        actionFeedback = ""
+        workQueue.async {
+            var outStr: NSString?
+            var errStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["start", self.daemonBinaryPath], &outStr, &errStr)
+            let msg: String
+            if rc == 0 {
+                msg = "后台监控守护进程已启动"
+            } else {
+                msg = "启动失败 (\(rc)): \((outStr as String?) ?? "") \((errStr as String?) ?? "")"
+            }
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.actionFeedback = msg
+                self.refreshStatusAndLogs()
+            }
+        }
+    }
+
+    func stopDaemon() {
+        isBusy = true
+        actionFeedback = ""
+        workQueue.async {
+            var outStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["stop"], &outStr, nil)
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.actionFeedback = rc == 0 ? "后台监控已停止" : "停止失败 (\(rc))"
+                self.refreshStatusAndLogs()
+            }
+        }
+    }
+
+    func restartDaemon() {
+        saveConfig()
+        isBusy = true
+        actionFeedback = ""
+        workQueue.async {
+            _ = fmaSpawnRoot(self.rootHelperPath, ["stop"], nil, nil)
+            var outStr: NSString?
+            var errStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["start", self.daemonBinaryPath], &outStr, &errStr)
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.actionFeedback = rc == 0 ? "守护进程已重启" : "重启失败 (\(rc)): \((errStr as String?) ?? "")"
+                self.refreshStatusAndLogs()
+            }
+        }
+    }
+
+    func sendDaemonTestNotification() {
+        saveConfig()
+        isBusy = true
+        actionFeedback = ""
+        workQueue.async {
+            var outStr: NSString?
+            var errStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["test-notify", self.daemonBinaryPath], &outStr, &errStr)
+            var message = ""
+            if let str = outStr as String?, let data = str.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let delivery = dict["delivery"] as? [String: Any] {
+                let ok = (delivery["success"] as? Bool) ?? false
+                let err = (delivery["error"] as? String) ?? ""
+                message = ok ? "守护进程测试通知已成功提交到系统通知中心" : "守护进程通知失败: \(err)"
+            } else {
+                message = rc == 0 ? "测试通知已触发" : "执行失败 (\(rc)): \((errStr as String?) ?? "")"
+            }
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.actionFeedback = message
+                self.refreshStatusAndLogs()
+            }
+        }
+    }
+
+    func refreshRoothideStatus() {
+        workQueue.async {
+            var outStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["roothide-status"], &outStr, nil)
+            if rc == 0, let str = outStr as String?, let data = str.data(using: .utf8),
+               let status = try? JSONDecoder().decode(RoothideStatus.self, from: data) {
+                DispatchQueue.main.async {
+                    self.roothideStatus = status
+                }
+            }
+        }
+    }
+
+    func installRoothideLaunchDaemon() {
+        saveConfig()
+        isBusy = true
+        actionFeedback = ""
+        workQueue.async {
+            var outStr: NSString?
+            var errStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["roothide-install", self.daemonBinaryPath], &outStr, &errStr)
+            DispatchQueue.main.async {
+                self.isBusy = false
+                if rc == 0 {
+                    self.actionFeedback = "已安装 Dopamine roothide 开机自启守护服务"
+                } else {
+                    self.actionFeedback = "安装自启失败: \((outStr as String?) ?? "") \((errStr as String?) ?? "")"
+                }
+                self.refreshAll()
+            }
+        }
+    }
+
+    func uninstallRoothideLaunchDaemon() {
+        isBusy = true
+        actionFeedback = ""
+        workQueue.async {
+            var outStr: NSString?
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["roothide-uninstall"], &outStr, nil)
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.actionFeedback = rc == 0 ? "已卸载开机自启并停止服务" : "卸载失败 (\(rc))"
+                self.refreshAll()
+            }
+        }
+    }
+
+    func clearEvents() {
+        workQueue.async {
+            _ = fmaSpawnRoot(self.rootHelperPath, ["clear-events"], nil, nil)
+            DispatchQueue.main.async {
+                self.events = []
+            }
+        }
+    }
+
+    func clearRawLogs() {
+        workQueue.async {
+            _ = fmaSpawnRoot(self.rootHelperPath, ["clear-raw"], nil, nil)
+            DispatchQueue.main.async {
+                self.rawLogs = []
+            }
+        }
+    }
+}

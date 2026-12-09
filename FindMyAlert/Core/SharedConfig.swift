@@ -1,0 +1,189 @@
+import Foundation
+
+enum FMAPaths {
+    static let stateDir = "/var/mobile/Library/Preferences/FindMyAlert"
+    static let configPath = "/var/mobile/Library/Preferences/FindMyAlert/config.json"
+    static let eventsPath = "/var/mobile/Library/Preferences/FindMyAlert/events.jsonl"
+    static let rawLogsPath = "/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl"
+    static let daemonPidPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.pid"
+    static let daemonStatusPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json"
+    static let daemonLogPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.log"
+
+    static let bundleId = "com.findmyalert.app"
+    static let darwinConfigChanged = "com.findmyalert.app.configChanged"
+    static let darwinEventPosted = "com.findmyalert.app.event"
+    static let darwinTestNotify = "com.findmyalert.app.testNotify"
+}
+
+enum DetectionSensitivity: Int, Codable, CaseIterable, Identifiable {
+    case strict = 0
+    case balanced = 1
+    case sensitive = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .strict: return "严格防误报"
+        case .balanced: return "标准推荐"
+        case .sensitive: return "高灵敏度"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .strict: return "需同时匹配 APNs 推送唤醒与定位进程活动，误报极低"
+        case .balanced: return "匹配推送链或强定位指令即报警，兼顾准确率与灵敏度"
+        case .sensitive: return "捕获任一查找相关推送或定位调用即报警，适合调试"
+        }
+    }
+}
+
+struct NotificationPreset: Identifiable {
+    let id: String
+    let name: String
+    let badge: String
+    let title: String
+    let subtitle: String
+    let body: String
+}
+
+struct AlertConfig: Codable, Equatable {
+    var notificationTitle: String = "查岗提醒"
+    var notificationSubtitle: String = ""
+    var notificationBody: String = "检测到「{type}」正在获取你的位置（{time}）"
+    var useSeparateTemplates: Bool = false
+    var deviceTitle: String = "查找设备定位提醒"
+    var deviceBody: String = "检测到「查找我的 iPhone」正在定位你的设备（{time}）"
+    var friendsTitle: String = "好友查岗提醒"
+    var friendsBody: String = "检测到「查找朋友」正在获取你的位置（{time}）"
+    var soundEnabled: Bool = true
+    var timeSensitive: Bool = true
+    var systemAlertFallback: Bool = false
+    var sensitivity: Int = DetectionSensitivity.balanced.rawValue
+    var cooldownSeconds: Double = 30
+    var ignoreSelfFindMy: Bool = true
+    var includeDebugLogs: Bool = true
+    var extraKeywords: [String] = []
+
+    static let presets: [NotificationPreset] = [
+        NotificationPreset(
+            id: "default",
+            name: "默认查岗提醒",
+            badge: "直观",
+            title: "查岗提醒",
+            subtitle: "",
+            body: "检测到「{type}」正在获取你的位置（{time}）"
+        ),
+        NotificationPreset(
+            id: "express",
+            name: "快递驿站伪装",
+            badge: "隐蔽",
+            title: "驿站取件通知",
+            subtitle: "菜鸟驿站",
+            body: "您的包裹已到站，请凭取件码 8-2-1042 及时前往驿站领取。"
+        ),
+        NotificationPreset(
+            id: "meeting",
+            name: "日程会议伪装",
+            badge: "隐蔽",
+            title: "日程提醒",
+            subtitle: "15分钟后开始",
+            body: "项目进度同步会议即将开始，请提前准备相关资料。"
+        ),
+        NotificationPreset(
+            id: "system",
+            name: "系统同步伪装",
+            badge: "低调",
+            title: "系统维护提示",
+            subtitle: "",
+            body: "iCloud 后台同步已完成（{time}），无需额外操作。"
+        )
+    ]
+
+    static func ensureDirectory() {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: FMAPaths.stateDir) {
+            try? fm.createDirectory(atPath: FMAPaths.stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o777])
+        }
+        chmod(FMAPaths.stateDir, 0o777)
+    }
+
+    static func load() -> AlertConfig {
+        ensureDirectory()
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: FMAPaths.configPath)),
+              let decoded = try? JSONDecoder().decode(AlertConfig.self, from: data) else {
+            let def = AlertConfig()
+            def.save(notifyDaemon: false)
+            return def
+        }
+        return decoded
+    }
+
+    func save(notifyDaemon: Bool = true) {
+        AlertConfig.ensureDirectory()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(self) {
+            try? data.write(to: URL(fileURLWithPath: FMAPaths.configPath), options: .atomic)
+            chmod(FMAPaths.configPath, 0o666)
+        }
+        if notifyDaemon {
+            fmaPostDarwinNotification(FMAPaths.darwinConfigChanged)
+        }
+    }
+
+    func renderPreview(trackType: String = "findMyFriends",
+                       process: String = "fmfd",
+                       detail: String = "refreshLocation",
+                       date: Date = Date()) -> (title: String, subtitle: String, body: String) {
+        var titleTpl = notificationTitle
+        let subTpl = notificationSubtitle
+        var bodyTpl = notificationBody
+
+        if useSeparateTemplates {
+            if trackType == "findMyDevice" {
+                if !deviceTitle.isEmpty { titleTpl = deviceTitle }
+                if !deviceBody.isEmpty { bodyTpl = deviceBody }
+            } else if trackType == "findMyFriends" {
+                if !friendsTitle.isEmpty { titleTpl = friendsTitle }
+                if !friendsBody.isEmpty { bodyTpl = friendsBody }
+            }
+        }
+
+        return (
+            replacePlaceholders(titleTpl, trackType: trackType, process: process, detail: detail, date: date),
+            replacePlaceholders(subTpl, trackType: trackType, process: process, detail: detail, date: date),
+            replacePlaceholders(bodyTpl, trackType: trackType, process: process, detail: detail, date: date)
+        )
+    }
+
+    private func replacePlaceholders(_ template: String,
+                                     trackType: String,
+                                     process: String,
+                                     detail: String,
+                                     date: Date) -> String {
+        guard !template.isEmpty else { return "" }
+        let typeDisplay: String
+        switch trackType {
+        case "findMyDevice": typeDisplay = "查找我的 iPhone"
+        case "findMyFriends": typeDisplay = "查找朋友"
+        default: typeDisplay = "查找位置"
+        }
+
+        let timeFmt = DateFormatter()
+        timeFmt.locale = Locale(identifier: "en_US_POSIX")
+        timeFmt.dateFormat = "HH:mm:ss"
+
+        let dateFmt = DateFormatter()
+        dateFmt.locale = Locale(identifier: "en_US_POSIX")
+        dateFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        return template
+            .replacingOccurrences(of: "{type}", with: typeDisplay)
+            .replacingOccurrences(of: "{time}", with: timeFmt.string(from: date))
+            .replacingOccurrences(of: "{date}", with: dateFmt.string(from: date))
+            .replacingOccurrences(of: "{process}", with: process)
+            .replacingOccurrences(of: "{detail}", with: detail)
+    }
+}
