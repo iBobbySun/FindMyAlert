@@ -1,6 +1,7 @@
 #import "LiveLogStream.h"
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <os/log.h>
 
 // Private LoggingSupport SPI interfaces (loaded dynamically via dlopen)
 @protocol FMAOSLogEventProxy <NSObject>
@@ -38,6 +39,8 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
 
 @interface FMALiveLogStream ()
 @property (nonatomic, assign, readwrite) BOOL isActive;
+@property (nonatomic, assign, readwrite) uint64_t receivedEventCount;
+@property (nonatomic, assign, readwrite) uint64_t droppedEventCount;
 @property (nonatomic, assign) BOOL shouldRun;
 @property (nonatomic, assign) BOOL includeDebugLogs;
 @property (nonatomic, assign) NSTimeInterval retryDelay;
@@ -152,6 +155,10 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
     uint64_t gen = self.streamGeneration;
     dispatch_queue_t queue = self.streamQueue;
 
+    // Per-stream health counters
+    self.receivedEventCount = 0;
+    self.droppedEventCount = 0;
+
     NSString *loadErr = nil;
     if (![self ensureFrameworkLoaded:&loadErr]) {
         [self scheduleReconnectOnQueueWithError:loadErr ?: @"无法加载 LoggingSupport.framework"];
@@ -201,18 +208,22 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
                 [stream setQueue:queue];
             }
 
-            // Narrow high-volume daemons (SpringBoard, locationd, apsd, runningboardd) at kernel/predicate level
+            // Narrow high-volume daemons (SpringBoard, locationd, apsd, runningboardd) at kernel/predicate level.
+            // The daemon's own process is included so the startup self-check log below can be observed.
+            NSString *selfName = NSProcessInfo.processInfo.processName ?: @"FindMyAlertDaemon";
             NSPredicate *predicate = [NSPredicate predicateWithFormat:
-                @"process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR "
+                @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR "
                  "(process == 'apsd' AND (eventMessage CONTAINS[c] 'fmip' OR eventMessage CONTAINS[c] 'fmf' OR eventMessage CONTAINS[c] 'findmy' OR eventMessage CONTAINS[c] 'fmd')) OR "
                  "(process == 'locationd' AND (eventMessage CONTAINS[c] 'fmfd' OR eventMessage CONTAINS[c] 'findmydeviced' OR eventMessage CONTAINS[c] 'findmylocateagent')) OR "
-                 "((process == 'SpringBoard' OR process == 'runningboardd') AND eventMessage CONTAINS[c] 'com.apple.findmy')"];
+                 "((process == 'SpringBoard' OR process == 'runningboardd') AND eventMessage CONTAINS[c] 'com.apple.findmy')",
+                 selfName];
             if ([stream respondsToSelector:@selector(setFilterPredicate:)]) {
                 @try {
                     [stream setFilterPredicate:predicate];
                 } @catch (NSException *ex) {
                     NSPredicate *fallback = [NSPredicate predicateWithFormat:
-                        @"process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR process == 'apsd'"];
+                        @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR process == 'apsd'",
+                        selfName];
                     @try {
                         [stream setFilterPredicate:fallback];
                     } @catch (NSException *ignored) {}
@@ -222,14 +233,41 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
             [stream setEventHandler:^(id<FMAOSLogEventProxy> event) {
                 __strong typeof(weakSelf) innerSelf = weakSelf;
                 if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen || !event || !innerSelf.eventCallback) return;
-                NSString *proc = [event respondsToSelector:@selector(process)] ? [event process] : nil;
-                if (proc.length == 0) return;
-                NSString *sub = [event respondsToSelector:@selector(subsystem)] ? [event subsystem] : nil;
-                NSString *cat = [event respondsToSelector:@selector(category)] ? [event category] : nil;
-                NSString *msg = [event respondsToSelector:@selector(composedMessage)] ? [event composedMessage] : nil;
-                NSDate *dt = [event respondsToSelector:@selector(date)] ? [event date] : nil;
-                innerSelf.eventCallback(proc, sub, cat, msg, dt);
+
+                // Any delivered event proves the live stream is actually working.
+                innerSelf.receivedEventCount += 1;
+                if (!innerSelf.isActive) {
+                    innerSelf.isActive = YES;
+                    if (innerSelf.statusCallback) {
+                        innerSelf.statusCallback(YES, nil);
+                    }
+                }
+
+                // NOTE: OSLogEventProxy intentionally reports NO from -respondsToSelector: for its
+                // private properties. Probing them with respondsToSelector: silently drops every
+                // event, so call them directly and guard with @try/@catch instead.
+                @try {
+                    NSString *proc = [event process];
+                    if (proc.length == 0) return;
+                    NSString *sub = [event subsystem];
+                    NSString *cat = [event category];
+                    NSString *msg = [event composedMessage];
+                    NSDate *dt = [event date];
+                    innerSelf.eventCallback(proc, sub, cat, msg, dt);
+                } @catch (NSException *ex) {
+                    // Best effort: a malformed/deallocated event must never crash the daemon.
+                }
             }];
+
+            if ([stream respondsToSelector:@selector(setDroppedEventHandler:)]) {
+                [stream setDroppedEventHandler:^(id droppedInfo) {
+                    dispatch_async(queue, ^{
+                        __strong typeof(weakSelf) innerSelf = weakSelf;
+                        if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen) return;
+                        innerSelf.droppedEventCount += 1;
+                    });
+                }];
+            }
 
             if ([stream respondsToSelector:@selector(setInvalidationHandler:)]) {
                 [stream setInvalidationHandler:^(NSInteger reason, id info) {
@@ -252,6 +290,31 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
 
             if ([stream respondsToSelector:@selector(activate)]) {
                 [stream activate];
+
+                // The private live stream can fail to activate silently (for example when diagnosticd
+                // rejects the request because com.apple.private.logging.stream is missing). Emit our own
+                // os_log event shortly after activation and require the stream to deliver at least one
+                // event (the probe itself qualifies) within the startup window; otherwise surface a real
+                // error to the App instead of pretending the stream is healthy.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), queue, ^{
+                    __strong typeof(weakSelf) innerSelf = weakSelf;
+                    if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen) return;
+                    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "FindMyAlert live stream self-check");
+                });
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), queue, ^{
+                    __strong typeof(weakSelf) innerSelf = weakSelf;
+                    if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen) return;
+                    if (innerSelf.receivedEventCount > 0) return;
+
+                    innerSelf.isActive = NO;
+                    NSString *msg = @"实时日志流在启动后 10 秒内没有收到任何事件（含自检日志）。"
+                                     "最常见的原因是守护进程缺少 com.apple.private.logging.stream 权限，"
+                                     "或 diagnosticd 拒绝了实时日志流请求。";
+                    if (innerSelf.statusCallback) {
+                        innerSelf.statusCallback(NO, msg);
+                    }
+                });
             }
         });
     }];

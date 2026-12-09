@@ -190,7 +190,11 @@ struct DashboardView: View {
             return "点击下方按钮启动独立 Root 守护进程监听 Find My 日志"
         }
         let streamText = (controller.snapshot?.streamActive == true) ? "日志流正常" : "日志流连接中"
-        return "PID \(controller.daemonPid) · \(streamText)"
+        var extra = ""
+        if let dropped = controller.snapshot?.droppedEvents, dropped > 0 {
+            extra = " · 丢事件 \(dropped)"
+        }
+        return "PID \(controller.daemonPid) · \(streamText)\(extra)"
     }
 
     private var metricsGrid: some View {

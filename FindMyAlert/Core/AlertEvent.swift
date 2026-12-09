@@ -125,6 +125,8 @@ struct DaemonSnapshot: Codable, Equatable {
     let streamActive: Bool
     let eventsProcessed: UInt64
     let alertsTriggered: UInt64
+    let droppedEvents: UInt64?
+    let lastEventAt: String?
     let lastError: String
     let lastDeliveryResult: String
 }
