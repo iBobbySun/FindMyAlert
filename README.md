@@ -1,21 +1,21 @@
 # find my (FindMyAlert)
 
 面向 **iOS 15.4（Dopamine roothide 越狱 + TrollStore）** 的独立查找监听通知 App（主屏幕显示名称为 **find my**）。
-实时监听系统「查找我的 iPhone」（`findmydeviced`）与「查找朋友」（`fmfd` / `findmylocateagent`）触发的远程定位链路，并由本独立 App 发出**完全自定义内容**的系统通知。
+实时监听系统「查找」App 的设备定位（`findmydeviced`）与联系人位置共享（`fmfd`）触发的远程定位链路，并由本独立 App 发出**完全自定义内容**的系统通知。
 
 ## 核心特性
 
 1. **实时查岗监控（低误报）**
-   - 独立轻量化后台守护进程 `FindMyAlertDaemon` 通过私有框架 `LoggingSupport.framework` (`OSLogEventLiveStream`) 实时分析 `apsd`、`findmydeviced`、`fmfd`、`findmylocateagent`、`locationd` 日志。
+   - 独立轻量化后台守护进程 `FindMyAlertDaemon` 通过私有框架 `LoggingSupport.framework` (`OSLogEventLiveStream`) 实时分析 `apsd`、`findmydeviced`、`fmfd`、`locationd` 日志。
    - 多信号时间窗关联状态机 + 噪音过滤（自动忽略 AirTag 信标、常规心跳、本机主动打开「查找」App 的 12 秒窗口）+ 同类型防抖冷却。
 2. **完全自定义通知内容**
    - 支持**固定伪装文案**（如快递驿站通知、日程提醒等，原样发送），也支持动态占位符：
-     - `{type}`：定位类型（查找我的 iPhone / 查找朋友 / 查找位置）
+     - `{type}`：定位类型（查找设备 / 查找联系人 / 查找位置）
      - `{time}`：触发时间（`HH:mm:ss`）
      - `{date}`：完整日期时间（`yyyy-MM-dd HH:mm:ss`）
      - `{process}`：触发进程名
      - `{detail}`：日志摘要
-   - 支持统一文案或按「查找我的 iPhone」/「查找朋友」分别定制标题与正文。
+   - 支持统一文案或按「查找设备」/「查找联系人」分别定制标题与正文。iOS 15 起「查找朋友」已并入「查找」App，系统不再提供独立的「查找朋友」App。
    - 支持通知提示音、时效性通知（Time Sensitive），以及可选锁屏系统弹窗（`CFUserNotification`）。
 3. **Dopamine roothide 开机自启**
    - 支持手动一键启停 Root 守护进程，也支持在 App 内一键将守护服务注册到 `.jbroot-*/Library/LaunchDaemons/com.findmyalert.daemon.plist`，实现重启越狱环境后自动后台监控。
@@ -32,14 +32,14 @@ clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Te
 bash Scripts/build_tipa.sh
 ```
 
-构建产物：`build/FindMyAlert_v1.0.2.tipa`
+构建产物：`build/FindMyAlert_v1.0.11.tipa`
 
 ## 真机安装与使用（iOS 15.4 Dopamine roothide）
 
-1. 将 `build/FindMyAlert_v1.0.2.tipa` 发送到手机，使用 **TrollStore** 安装。
+1. 将 `build/FindMyAlert_v1.0.11.tipa` 发送到手机，使用 **TrollStore** 安装。
 2. 首次打开 **find my**：
    - 允许通知权限（建议在「系统设置 → 通知 → find my」确认横幅、锁屏、声音、时效性通知均开启）。
 3. 在 **通知设置** 标签页定制你希望显示的通知标题/副标题/正文（支持快捷伪装模板），分别点击「发送 App 测试通知」与「由后台守护进程发送测试通知」确认弹窗正常。
 4. 在 **监控** 标签页点击「启动后台监控」；如需开机自启，点击「安装 LaunchDaemon 自启」。
    - **注意**：如需在 TrollStore 中卸载 App，请先在 **监控** 标签页点击「卸载开机自启」。
-5. 用另一台设备通过「查找」定位本机进行实测；可在 **实时日志** 标签页查看命中的系统日志并调整灵敏度（`严格防误报` / `标准推荐` / `高灵敏度`）。
+5. 用另一台设备通过「查找」App 的「设备」或「联系人」定位本机进行实测；可在 **实时日志** 标签页查看命中的系统日志并调整灵敏度（`严格防误报` / `标准推荐` / `高灵敏度`）。

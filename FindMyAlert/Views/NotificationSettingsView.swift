@@ -121,25 +121,28 @@ struct NotificationSettingsView: View {
                     .padding(.vertical, 2)
                 }
 
-                Section(header: Text("按查岗类型分别指定文案")) {
-                    Toggle("区分「查找设备」与「查找朋友」文案", isOn: $controller.config.useSeparateTemplates)
+                Section(
+                    header: Text("按查岗类型分别指定文案"),
+                    footer: Text("iOS 15 起「查找朋友」已并入「查找」App，不再有独立 App；这里按「设备」和「联系人」两种定位来源区分。")
+                ) {
+                    Toggle("区分「设备」与「联系人」文案", isOn: $controller.config.useSeparateTemplates)
                     if controller.config.useSeparateTemplates {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("查找我的 iPhone — 标题 / 正文")
+                            Text("设备定位 — 标题 / 正文")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            TextField("设备查找标题", text: $controller.config.deviceTitle)
+                            TextField("设备定位标题", text: $controller.config.deviceTitle)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
-                            TextField("设备查找正文", text: $controller.config.deviceBody)
+                            TextField("设备定位正文", text: $controller.config.deviceBody)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
                         }
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("查找朋友 — 标题 / 正文")
+                            Text("联系人定位 — 标题 / 正文")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            TextField("好友查找标题", text: $controller.config.friendsTitle)
+                            TextField("联系人定位标题", text: $controller.config.friendsTitle)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
-                            TextField("好友查找正文", text: $controller.config.friendsBody)
+                            TextField("联系人定位正文", text: $controller.config.friendsBody)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
                         }
                     }

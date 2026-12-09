@@ -53,10 +53,10 @@ struct AlertConfig: Codable, Equatable {
     var notificationSubtitle: String = ""
     var notificationBody: String = "检测到「{type}」正在获取你的位置（{time}）"
     var useSeparateTemplates: Bool = false
-    var deviceTitle: String = "查找设备定位提醒"
-    var deviceBody: String = "检测到「查找我的 iPhone」正在定位你的设备（{time}）"
-    var friendsTitle: String = "好友查岗提醒"
-    var friendsBody: String = "检测到「查找朋友」正在获取你的位置（{time}）"
+    var deviceTitle: String = "设备定位提醒"
+    var deviceBody: String = "检测到「查找」App 正在定位你的设备（{time}）"
+    var friendsTitle: String = "联系人定位提醒"
+    var friendsBody: String = "检测到「查找」App 正在通过联系人获取你的位置（{time}）"
     var soundEnabled: Bool = true
     var timeSensitive: Bool = true
     var systemAlertFallback: Bool = false
@@ -140,11 +140,37 @@ struct AlertConfig: Codable, Equatable {
             return def
         }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: FMAPaths.configPath)),
-              let decoded = try? JSONDecoder().decode(AlertConfig.self, from: data) else {
+              var decoded = try? JSONDecoder().decode(AlertConfig.self, from: data) else {
             // Preserve user's existing file on disk instead of overwriting on partial decode failures
             return AlertConfig()
         }
+        if decoded.migrateLegacyDefaults() {
+            decoded.save(notifyDaemon: false)
+        }
         return decoded
+    }
+
+    /// Migrate the pre-1.0.3 default copy to the neutral "查找" App wording.
+    /// Exact matches only, so user-customized templates are preserved.
+    mutating func migrateLegacyDefaults() -> Bool {
+        var changed = false
+        if deviceTitle == "查找设备定位提醒" {
+            deviceTitle = "设备定位提醒"
+            changed = true
+        }
+        if deviceBody == "检测到「查找我的 iPhone」正在定位你的设备（{time}）" {
+            deviceBody = "检测到「查找」App 正在定位你的设备（{time}）"
+            changed = true
+        }
+        if friendsTitle == "好友查岗提醒" {
+            friendsTitle = "联系人定位提醒"
+            changed = true
+        }
+        if friendsBody == "检测到「查找朋友」正在获取你的位置（{time}）" {
+            friendsBody = "检测到「查找」App 正在通过联系人获取你的位置（{time}）"
+            changed = true
+        }
+        return changed
     }
 
     func save(notifyDaemon: Bool = true) {
@@ -207,8 +233,8 @@ struct AlertConfig: Codable, Equatable {
         guard !template.isEmpty else { return "" }
         let typeDisplay: String
         switch trackType {
-        case "findMyDevice": typeDisplay = "查找我的 iPhone"
-        case "findMyFriends": typeDisplay = "查找朋友"
+        case "findMyDevice": typeDisplay = "查找设备"
+        case "findMyFriends": typeDisplay = "查找联系人"
         default: typeDisplay = "查找位置"
         }
 

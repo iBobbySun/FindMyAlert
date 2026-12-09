@@ -1,4 +1,5 @@
 #import "DetectionEngine.h"
+#import <os/log.h>
 
 NSString * const kFMAStateDir = @"/var/mobile/Library/Preferences/FindMyAlert";
 NSString * const kFMAConfigPath = @"/var/mobile/Library/Preferences/FindMyAlert/config.json";
@@ -56,10 +57,10 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     cfg.notificationSubtitle = @"";
     cfg.notificationBody = @"检测到「{type}」正在获取你的位置（{time}）";
     cfg.useSeparateTemplates = NO;
-    cfg.deviceTitle = @"查找设备定位提醒";
-    cfg.deviceBody = @"检测到「查找我的 iPhone」正在定位你的设备（{time}）";
-    cfg.friendsTitle = @"好友查岗提醒";
-    cfg.friendsBody = @"检测到「查找朋友」正在获取你的位置（{time}）";
+    cfg.deviceTitle = @"设备定位提醒";
+    cfg.deviceBody = @"检测到「查找」App 正在定位你的设备（{time}）";
+    cfg.friendsTitle = @"联系人定位提醒";
+    cfg.friendsBody = @"检测到「查找」App 正在通过联系人获取你的位置（{time}）";
     cfg.soundEnabled = YES;
     cfg.timeSensitive = YES;
     cfg.systemAlertFallback = NO;
@@ -114,6 +115,21 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         }
         cfg.extraKeywords = cleaned;
     }
+
+    // Migrate the pre-1.0.3 default copy to the neutral "查找" App wording. Only exact legacy
+    // defaults are touched, so user-customized templates are preserved.
+    if ([cfg.deviceTitle isEqualToString:@"查找设备定位提醒"]) {
+        cfg.deviceTitle = @"设备定位提醒";
+    }
+    if ([cfg.deviceBody isEqualToString:@"检测到「查找我的 iPhone」正在定位你的设备（{time}）"]) {
+        cfg.deviceBody = @"检测到「查找」App 正在定位你的设备（{time}）";
+    }
+    if ([cfg.friendsTitle isEqualToString:@"好友查岗提醒"]) {
+        cfg.friendsTitle = @"联系人定位提醒";
+    }
+    if ([cfg.friendsBody isEqualToString:@"检测到「查找朋友」正在获取你的位置（{time}）"]) {
+        cfg.friendsBody = @"检测到「查找」App 正在通过联系人获取你的位置（{time}）";
+    }
     return cfg;
 }
 
@@ -167,6 +183,8 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 @property (nonatomic, strong, nullable) NSDate *lastLocationdSignalTime;
 @property (nonatomic, copy, nullable) NSString *lastLocationdSignalType;
 @property (nonatomic, copy, nullable) NSString *lastLocationdSignalLine;
+@property (nonatomic, strong, nullable) NSDate *lastFMFLocalClientSessionTime;
+@property (nonatomic, strong, nullable) NSDate *lastSecureLocationsCommandTime;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lastAlertTimeByType;
 @end
 
@@ -183,10 +201,10 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
 + (NSString *)displayNameForTrackType:(NSString *)trackType {
     if ([trackType isEqualToString:kFMATrackTypeDevice]) {
-        return @"查找我的 iPhone";
+        return @"查找设备";
     }
     if ([trackType isEqualToString:kFMATrackTypeFriends]) {
-        return @"查找朋友";
+        return @"查找联系人";
     }
     return @"查找位置";
 }
@@ -225,13 +243,19 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     NSString *msgLower = msg.lowercaseString;
     NSString *combinedLower = [NSString stringWithFormat:@"%@ %@ %@", subLower, catLower, msgLower];
 
-    // Self-open FindMy detection (used for suppression when user opens Find My app locally)
+    BOOL hasNegativeLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"inactive", @"deactivate", @"background", @"suspend", @"terminate", @"didenterbackground"]];
+    BOOL hasPositiveLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"foreground", @"launching", @"launch", @"activating", @"activate", @"willenterforeground", @"becameactive", @"becomeactive"]];
+
+    // Self-open FindMy detection (used for suppression when user opens Find My app locally).
+    // The Find My app also emits routine background network/refresh logs, so only explicit
+    // foreground/activation lifecycle messages may mark a self-open. Treating every FindMy
+    // log line as "user opened Find My" would suppress genuine remote lookups.
     if ([procLower isEqualToString:@"findmy"]) {
-        self.lastSelfFindMyOpenTime = now;
+        if (hasPositiveLifecycle && !hasNegativeLifecycle) {
+            self.lastSelfFindMyOpenTime = now;
+        }
         return nil;
     }
-    BOOL hasNegativeLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"inactive", @"deactivate", @"background", @"suspend", @"terminate", @"didenterbackground"]];
-    BOOL hasPositiveLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"foreground", @"launching", @"launch", @"activating", @"activate", @"willenterforeground", @"becameactive"]];
     if (([procLower isEqualToString:@"springboard"] || [procLower isEqualToString:@"runningboardd"]) &&
         [combinedLower containsString:@"com.apple.findmy"] &&
         !hasNegativeLifecycle &&
@@ -253,7 +277,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     // Explicit strong remote locate commands bypass benign noise filtering
     NSArray<NSString *> *deviceStrongKeywords = @[
-        @"locatecommand", @"fmdlocate", @"startlocating", @"startlocationmonitoring",
+        @"locatecommand", @"fmdlocate", @"fmdcommandhandlerlocate", @"startlocating",
         @"handleincomingmessage",
         @"didreceivemessagefortopic", @"pushmessage", @"sendcurrentlocation",
         @"playsound", @"lostmode", @"remotelocate", @"fetchlocation"
@@ -275,9 +299,23 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         @"bluetooth", @"btle", @"battery", @"cleanup", @"expire",
         @"offlinefinding", @"crowdsourced", @"accessory", @"ba_", @"advertisement"
     ];
-    BOOL isNoisyRoutine = !hasExplicitStrong && !hasExtraKeyword &&
-                          ([procLower isEqualToString:@"findmybeaconingd"] ||
-                           [FMADetectionEngine string:combinedLower containsAny:noiseKeywords]);
+    BOOL isInternalLocationCallback = isFindMyDaemon &&
+        ([subLower hasPrefix:@"com.apple.locationd"] ||
+         [subLower hasPrefix:@"com.apple.locationsupport"] ||
+         [subLower hasPrefix:@"com.apple.defaults"] ||
+         [catLower isEqualToString:@"locations"] ||
+         [catLower isEqualToString:@"extensions"] ||
+         [msgLower hasPrefix:@"cl:"] ||
+         [msgLower hasPrefix:@"clconnection"] ||
+         [msgLower containsString:@"cllocationmanager"] ||
+         [msgLower containsString:@"clconnection::"] ||
+         [msgLower containsString:@"fmgeolocatable"] ||
+         [msgLower containsString:@"unhandled location type"] ||
+         [msgLower containsString:@"received location with position type"]);
+    BOOL isNoisyRoutine = isInternalLocationCallback ||
+                          (!hasExplicitStrong && !hasExtraKeyword &&
+                           ([procLower isEqualToString:@"findmybeaconingd"] ||
+                            [FMADetectionEngine string:combinedLower containsAny:noiseKeywords]));
 
     // Determine whether this log line is relevant enough for Raw Log display
     BOOL relevantRaw = NO;
@@ -295,31 +333,61 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     NSString *formattedLine = [NSString stringWithFormat:@"[%@] %@", process, msg];
 
-    // Remote push receipt logged by the Find My daemons themselves. On iOS the APS delivery for
-    // Find My is often logged by fmfd / findmydeviced (not only by apsd), for example:
-    //   "Received APS message (topic: com.apple.icloud.fmfd.aps) : {...}"
-    // Treat it as push evidence so a subsequent locate/refresh activity within the correlation
-    // window can trigger an alert.
-    if (isFindMyDaemon) {
-        NSArray<NSString *> *pushReceiptKeywords = @[
-            @"received aps message", @"received message for topic",
-            @"didreceivemessagefortopic", @"aps message on topic",
-            @"pushmessage", @"handlepush"
-        ];
-        if ([FMADetectionEngine string:msgLower containsAny:pushReceiptKeywords]) {
-            NSString *pushType = [procLower isEqualToString:@"findmydeviced"]
-                ? kFMATrackTypeDevice
-                : kFMATrackTypeFriends;
-            self.lastPushTime = now;
-            self.lastPushType = pushType;
-            self.lastPushLine = formattedLine;
-        }
+    // FMCore emits extra APS activity lines alongside the real APS receipt. They are not
+    // locate signals; dropping them also prevents them from overwriting the more specific
+    // Secure Locations push type recorded a few milliseconds earlier.
+    BOOL isApsHandlingNoise = isFindMyDaemon &&
+        ([msgLower containsString:@"aps message received"] ||
+         [msgLower containsString:@"push message received"] ||
+         [msgLower containsString:@"handling push without intent"] ||
+         [msgLower containsString:@"checking for a handler"] ||
+         [msgLower containsString:@"found delegate with matching topic"]);
+    if (isApsHandlingNoise) {
+        return nil;
+    }
+
+    // APS delivery callbacks are push evidence only. They arrive for every Find My push and
+    // must not fire a device alert by themselves; the follow-up locate / Secure Locations log
+    // decides whether this is a device lookup or a contact lookup.
+    NSArray<NSString *> *pushReceiptKeywords = @[
+        @"received aps message", @"received message for topic",
+        @"didreceivemessagefortopic", @"aps message on topic",
+        @"pushmessage", @"handlepush",
+        @"apsxpcdelivermessageevent", @"created apsincomingmessage"
+    ];
+    BOOL isPushReceiptLog = isFindMyDaemon &&
+        [FMADetectionEngine string:msgLower containsAny:pushReceiptKeywords];
+    BOOL isApsdDeliveryLog = isFindMyDaemon &&
+        ([subLower hasPrefix:@"com.apple.apsd"] ||
+         [msgLower containsString:@"apsxpcdelivermessageevent"] ||
+         [msgLower containsString:@"created apsincomingmessage"]);
+    BOOL isPushOnlyLog = isPushReceiptLog || isApsdDeliveryLog;
+    if (isPushOnlyLog) {
+        NSString *pushType = [procLower isEqualToString:@"findmydeviced"]
+            ? kFMATrackTypeDevice
+            : kFMATrackTypeFriends;
+        self.lastPushTime = now;
+        self.lastPushType = pushType;
+        self.lastPushLine = formattedLine;
+    }
+
+    BOOL isSecureLocationsEvent = ([procLower isEqualToString:@"findmydeviced"] &&
+        ([combinedLower containsString:@"securelocation"] ||
+         [msgLower containsString:@"startlocationmonitoring"] ||
+         [msgLower containsString:@"received location command push"] ||
+         [msgLower containsString:@"received location payload push"]));
+
+    // fmfd logs "Added client session" when the local Find My app connects. The refresh that
+    // follows belongs to the app's own UI refresh, not to a remote locate request.
+    if ([procLower isEqualToString:@"fmfd"] && [msgLower containsString:@"added client session"]) {
+        self.lastFMFLocalClientSessionTime = now;
     }
 
     BOOL hitSignalA = NO;
     BOOL hitSignalBStrong = NO;
     BOOL hitSignalBModerate = NO;
     BOOL hitSignalC = NO;
+    BOOL hitSecureLocationsStart = NO;
     NSString *eventTrackType = kFMATrackTypeGeneric;
     NSString *summary = @"";
 
@@ -344,30 +412,52 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     }
     // Signal B: Find My daemon locating activity
     else if ([procLower isEqualToString:@"findmydeviced"]) {
-        eventTrackType = kFMATrackTypeDevice;
-        NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"currentlocation", @"command", @"push", @"aps"];
-        if ([FMADetectionEngine string:msgLower containsAny:deviceStrongKeywords] || hasExtraKeyword) {
-            hitSignalBStrong = YES;
-            summary = @"findmydeviced 执行远程定位指令";
-        } else if ([FMADetectionEngine string:msgLower containsAny:moderateKeywords]) {
-            hitSignalBModerate = YES;
-            self.lastModerateSignalTime = now;
-            self.lastModerateSignalType = eventTrackType;
-            self.lastModerateSignalLine = formattedLine;
-            summary = @"findmydeviced 定位活动";
+        if (!isPushOnlyLog) {
+            if (isSecureLocationsEvent) {
+                // iOS 15.4 routes Find My "People / 联系人" requests through findmydeviced's
+                // Secure Locations path instead of fmfd. Classify those logs as a contact lookup.
+                eventTrackType = kFMATrackTypeFriends;
+                if ([msgLower containsString:@"received location command push"] ||
+                    [msgLower containsString:@"received location payload push"]) {
+                    self.lastPushTime = now;
+                    self.lastPushType = kFMATrackTypeFriends;
+                    self.lastPushLine = formattedLine;
+                    self.lastSecureLocationsCommandTime = now;
+                }
+                if ([msgLower containsString:@"startlocationmonitoring"]) {
+                    hitSignalBStrong = YES;
+                    hitSecureLocationsStart = YES;
+                    summary = @"findmydeviced 启动联系人位置监控";
+                }
+            } else {
+                eventTrackType = kFMATrackTypeDevice;
+                // Device alerts require an explicit locate/command keyword. Internal location
+                // bookkeeping (defaults lookups, CLLocation callbacks, "Handling push...") also
+                // contains words like "location"/"command" and must not trigger by itself.
+                if ([FMADetectionEngine string:msgLower containsAny:deviceStrongKeywords] || hasExtraKeyword) {
+                    hitSignalBStrong = YES;
+                    summary = @"findmydeviced 执行远程定位指令";
+                }
+            }
         }
     } else if ([procLower isEqualToString:@"fmfd"] || [procLower isEqualToString:@"findmylocateagent"]) {
-        eventTrackType = kFMATrackTypeFriends;
-        NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"startupdatinglocation", @"refresh", @"push", @"command"];
-        if ([FMADetectionEngine string:msgLower containsAny:friendsStrongKeywords] || hasExtraKeyword) {
-            hitSignalBStrong = YES;
-            summary = [NSString stringWithFormat:@"%@ 响应位置共享查询", process];
-        } else if ([FMADetectionEngine string:msgLower containsAny:moderateKeywords]) {
-            hitSignalBModerate = YES;
-            self.lastModerateSignalTime = now;
-            self.lastModerateSignalType = eventTrackType;
-            self.lastModerateSignalLine = formattedLine;
-            summary = [NSString stringWithFormat:@"%@ 定位活动", process];
+        if (!isPushOnlyLog) {
+            eventTrackType = kFMATrackTypeFriends;
+            NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"startupdatinglocation", @"refresh", @"push", @"command"];
+            BOOL hasRecentLocalClientSession = (self.lastFMFLocalClientSessionTime != nil &&
+                                                [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] >= 0 &&
+                                                [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] <= 3.0);
+            if ([FMADetectionEngine string:msgLower containsAny:friendsStrongKeywords] || hasExtraKeyword) {
+                hitSignalBStrong = YES;
+                summary = [NSString stringWithFormat:@"%@ 响应位置共享查询", process];
+            } else if (!hasRecentLocalClientSession &&
+                       [FMADetectionEngine string:msgLower containsAny:moderateKeywords]) {
+                hitSignalBModerate = YES;
+                self.lastModerateSignalTime = now;
+                self.lastModerateSignalType = eventTrackType;
+                self.lastModerateSignalLine = formattedLine;
+                summary = [NSString stringWithFormat:@"%@ 定位活动", process];
+            }
         }
     }
     // Signal C: locationd client activation by Find My daemon
@@ -406,12 +496,25 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     BOOL hasRecentPush = (self.lastPushTime != nil &&
                           [now timeIntervalSinceDate:self.lastPushTime] >= 0 &&
                           [now timeIntervalSinceDate:self.lastPushTime] <= kFMAPushCorrelationWindowSeconds);
+    // A device push must not validate a friends locate event (and vice versa). Without this
+    // check, opening the local Find My app shortly after an unrelated findmydeviced push can
+    // turn fmfd's local refresh into a false friends alert.
+    if (hasRecentPush && self.lastPushType.length > 0 &&
+        ![self.lastPushType isEqualToString:kFMATrackTypeGeneric] &&
+        ![eventTrackType isEqualToString:kFMATrackTypeGeneric] &&
+        ![self.lastPushType isEqualToString:eventTrackType]) {
+        hasRecentPush = NO;
+    }
     BOOL hasRecentModerateB = (self.lastModerateSignalTime != nil &&
                                [now timeIntervalSinceDate:self.lastModerateSignalTime] >= 0 &&
                                [now timeIntervalSinceDate:self.lastModerateSignalTime] <= kFMALocationCorrelationWindowSeconds);
     BOOL hasRecentC = (self.lastLocationdSignalTime != nil &&
                        [now timeIntervalSinceDate:self.lastLocationdSignalTime] >= 0 &&
                        [now timeIntervalSinceDate:self.lastLocationdSignalTime] <= kFMALocationCorrelationWindowSeconds);
+    BOOL hasRecentSecureCommand = (self.lastSecureLocationsCommandTime != nil &&
+                                   [now timeIntervalSinceDate:self.lastSecureLocationsCommandTime] >= 0 &&
+                                   [now timeIntervalSinceDate:self.lastSecureLocationsCommandTime] <= kFMAPushCorrelationWindowSeconds);
+    BOOL secureStartCorrelated = (hitSecureLocationsStart && hasRecentSecureCommand);
 
     BOOL shouldTrigger = NO;
     NSString *confidence = @"medium";
@@ -419,7 +522,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     switch (self.config.sensitivity) {
         case FMASensitivityStrict: {
-            if (hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) {
+            if ((hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) || secureStartCorrelated) {
                 shouldTrigger = YES;
                 confidence = @"high";
             } else if (hitSignalA && (hasRecentModerateB || hasRecentC)) {
@@ -429,13 +532,13 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
             break;
         }
         case FMASensitivityBalanced: {
-            if (hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) {
+            if ((hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) || secureStartCorrelated) {
                 shouldTrigger = YES;
                 confidence = @"high";
             } else if (hitSignalA && (hasRecentModerateB || hasRecentC)) {
                 shouldTrigger = YES;
                 confidence = @"high";
-            } else if (hitSignalBStrong) {
+            } else if (hitSignalBStrong && (!hitSecureLocationsStart || hasRecentPush)) {
                 shouldTrigger = YES;
                 confidence = @"high";
             } else if ((hitSignalBModerate && hasRecentC) || (hitSignalC && hasRecentModerateB)) {
@@ -477,10 +580,26 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         }
     }
 
+    if (isSecureLocationsEvent &&
+        ([msgLower containsString:@"startlocationmonitoring"] ||
+         [msgLower containsString:@"received location command push"])) {
+        long long selfMs = self.lastSelfFindMyOpenTime
+            ? (long long)([now timeIntervalSinceDate:self.lastSelfFindMyOpenTime] * 1000.0) : -1;
+        NSDate *lastAlertDate = self.lastAlertTimeByType[eventTrackType];
+        long long alertMs = lastAlertDate
+            ? (long long)([now timeIntervalSinceDate:lastAlertDate] * 1000.0) : -1;
+        long long cmdMs = self.lastSecureLocationsCommandTime
+            ? (long long)([now timeIntervalSinceDate:self.lastSecureLocationsCommandTime] * 1000.0) : -1;
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                         "FindMyAlert secure type=%{public}@ pushType=%{public}@ push=%d strong=%d start=%d selfMs=%lld alertMs=%lld cmdMs=%lld corr=%d trigger=%d sens=%ld msg=%{public}@",
+                         eventTrackType, self.lastPushType ?: @"", hasRecentPush,
+                         hitSignalBStrong, hitSecureLocationsStart, selfMs, alertMs, cmdMs,
+                         secureStartCorrelated, shouldTrigger, (long)self.config.sensitivity, msg);
+    }
+
     if (shouldTrigger) {
         self.lastAlertTimeByType[eventTrackType] = now;
-        if (hasRecentPush && self.lastPushLine && ![self.lastPushLine isEqualToString:formattedLine]) {
-            [matched addObject:self.lastPushLine];
+        if (hasRecentPush && self.lastPushLine && ![self.lastPushLine isEqualToString:formattedLine]) {            [matched addObject:self.lastPushLine];
         }
         if (hasRecentModerateB && self.lastModerateSignalLine && ![self.lastModerateSignalLine isEqualToString:formattedLine]) {
             [matched addObject:self.lastModerateSignalLine];
