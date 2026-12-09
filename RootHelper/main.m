@@ -318,6 +318,25 @@ static NSString *FMAFindLaunchctl(NSString *jbroot) {
     return @"/bin/launchctl";
 }
 
+// RootHide's bootstrap launchctl is vrooted: it interprets path arguments relative to jbroot.
+// Convert a rootfs path that lives inside jbroot (e.g. <jbroot>/Library/LaunchDaemons/x.plist)
+// into the jbroot-based form (/Library/LaunchDaemons/x.plist) RootHide expects.
+static NSString *FMAJBrootArgumentPath(NSString *jbroot, NSString *path) {
+    if (jbroot.length == 0 || path.length == 0) return path;
+    if ([path isEqualToString:jbroot]) return @"/";
+    if ([path hasPrefix:jbroot]) {
+        NSString *rest = [path substringFromIndex:jbroot.length];
+        if (rest.length == 0) return @"/";
+        if (![rest hasPrefix:@"/"]) rest = [@"/" stringByAppendingString:rest];
+        return rest;
+    }
+    return path;
+}
+
+static NSString *FMADaemonServiceTarget(void) {
+    return [NSString stringWithFormat:@"system/%@", kFMADaemonLabel];
+}
+
 static void FMATruncateDaemonLogIfNeeded(void) {
     struct stat st;
     if (stat(kFMADaemonLogPath.UTF8String, &st) != 0) return;
@@ -338,9 +357,10 @@ static int FMAStopDaemonInternal(BOOL unloadLaunchd) {
             NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
             if ([[NSFileManager defaultManager] fileExistsAtPath:plistPath]) {
                 NSString *launchctl = FMAFindLaunchctl(jbroot);
-                // Unload without -w so boot autostart plist remains enabled across reboots
-                FMARunSyncTool(launchctl, @[@"unload", plistPath], nil, nil);
-                FMARunSyncTool(launchctl, @[@"bootout", @"system", plistPath], nil, nil);
+                // bootout a service target instead of a rootfs path: the bootstrap launchctl is
+                // vrooted on roothide, and `unload -w` would persist the service as disabled.
+                FMARunSyncTool(launchctl, @[@"bootout", FMADaemonServiceTarget()], nil, nil);
+                FMARunSyncTool(launchctl, @[@"bootout", @"system", FMAJBrootArgumentPath(jbroot, plistPath)], nil, nil);
             }
         }
     }
@@ -413,12 +433,19 @@ static int FMAStartDaemon(NSString *daemonPath) {
             : nil;
         if (plistBin && [plistBin isEqualToString:daemonPath]) {
             NSString *launchctl = FMAFindLaunchctl(jbroot);
-            int rc = FMARunSyncTool(launchctl, @[@"load", plistPath], nil, nil);
-            if (rc != 0) {
-                FMARunSyncTool(launchctl, @[@"bootstrap", @"system", plistPath], nil, nil);
+            NSString *plistArg = FMAJBrootArgumentPath(jbroot, plistPath);
+            // Clear stale registrations first, then enable + bootstrap. Avoid the deprecated
+            // load/unload -w pair: -w persists a disabled state and breaks bootstrap on failure.
+            FMARunSyncTool(launchctl, @[@"bootout", FMADaemonServiceTarget()], nil, nil);
+            FMARunSyncTool(launchctl, @[@"enable", FMADaemonServiceTarget()], nil, nil);
+            FMARunSyncTool(launchctl, @[@"bootstrap", @"system", plistArg], nil, nil);
+
+            pid_t launchedPid = -1;
+            for (int i = 0; i < 30; i++) {
+                launchedPid = FMAFindRunningDaemonPid();
+                if (launchedPid > 1) break;
+                usleep(100000);
             }
-            usleep(350000);
-            pid_t launchedPid = FMAFindRunningDaemonPid();
             if (launchedPid > 1) {
                 FMAPrintJSON(@{@"ok": @YES, @"pid": @(launchedPid), @"viaLaunchd": @YES, @"error": @""});
                 return 0;
@@ -512,7 +539,9 @@ static int FMARoothideStatus(void) {
             stale = YES;
         }
     }
-    FMAPrintJSON(@{@"detected": @YES, @"jbroot": jbroot, @"installed": @(installed), @"stale": @(stale)});
+    pid_t runningPid = FMAFindRunningDaemonPid();
+    FMAPrintJSON(@{@"detected": @YES, @"jbroot": jbroot, @"installed": @(installed), @"stale": @(stale),
+                   @"running": @(runningPid > 1), @"pid": @(runningPid > 1 ? runningPid : 0)});
     return 0;
 }
 
@@ -543,6 +572,7 @@ static int FMARoothideInstall(NSString *daemonPath) {
         @"KeepAlive": @{@"SuccessfulExit": @NO},
         @"UserName": @"root",
         @"ProcessType": @"Background",
+        @"EnvironmentVariables": @{@"DISABLE_TWEAKS": @"1"},
         @"StandardOutPath": kFMADaemonLogPath,
         @"StandardErrorPath": kFMADaemonLogPath
     };
@@ -559,26 +589,52 @@ static int FMARoothideInstall(NSString *daemonPath) {
     chown(plistPath.UTF8String, 0, 0);
     chmod(plistPath.UTF8String, 0644);
 
-    // Stop manual instance cleanly (without emitting duplicate JSON) before loading via launchctl
+    NSString *launchctl = FMAFindLaunchctl(jbroot);
+    NSString *plistArg = FMAJBrootArgumentPath(jbroot, plistPath);
+
+    // Remove any previously registered instance first (bootout does not persist a disabled state).
+    FMARunSyncTool(launchctl, @[@"bootout", FMADaemonServiceTarget()], nil, nil);
+    FMARunSyncTool(launchctl, @[@"bootout", @"system", plistArg], nil, nil);
+
+    // Stop manually started instances cleanly (without emitting duplicate JSON).
     FMAStopDaemonInternal(NO);
 
-    NSString *launchctl = FMAFindLaunchctl(jbroot);
     NSString *outStr = nil, *errStr = nil;
-    FMARunSyncTool(launchctl, @[@"unload", @"-w", plistPath], nil, nil);
-    int rc = FMARunSyncTool(launchctl, @[@"load", @"-w", plistPath], &outStr, &errStr);
+    // Make sure a previous install's `unload -w` (v1.0.1 and earlier) does not leave the
+    // service disabled, then bootstrap it with a jbroot-based path.
+    FMARunSyncTool(launchctl, @[@"enable", FMADaemonServiceTarget()], nil, nil);
+    int rc = FMARunSyncTool(launchctl, @[@"bootstrap", @"system", plistArg], &outStr, &errStr);
+
+    // launchctl returning 0 only means the plist was accepted. Verify the daemon is actually running.
+    pid_t launchedPid = -1;
+    if (rc == 0) {
+        for (int i = 0; i < 30; i++) {
+            launchedPid = FMAFindRunningDaemonPid();
+            if (launchedPid > 1) break;
+            usleep(100000);
+        }
+    }
+    BOOL running = launchedPid > 1;
+
+    NSString *errorMessage = @"";
     if (rc != 0) {
-        rc = FMARunSyncTool(launchctl, @[@"bootstrap", @"system", plistPath], &outStr, &errStr);
+        errorMessage = errStr.length > 0 ? errStr : (outStr.length > 0 ? outStr : @"launchctl bootstrap 失败");
+    } else if (!running) {
+        errorMessage = @"服务已注册，但守护进程未启动（请检查 daemon.log 与签名/沙盒限制）";
     }
 
     FMAPrintJSON(@{
-        @"ok": @(rc == 0),
+        @"ok": @(rc == 0 && running),
+        @"running": @(running),
+        @"pid": @(running ? launchedPid : 0),
         @"plistPath": plistPath,
         @"launchctl": launchctl,
+        @"serviceTarget": FMADaemonServiceTarget(),
         @"rc": @(rc),
         @"output": outStr ?: @"",
-        @"error": errStr ?: @""
+        @"error": errorMessage ?: @""
     });
-    return rc == 0 ? 0 : 3;
+    return (rc == 0 && running) ? 0 : 3;
 }
 
 static int FMARoothideUninstall(void) {
@@ -590,8 +646,8 @@ static int FMARoothideUninstall(void) {
     NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
     NSString *launchctl = FMAFindLaunchctl(jbroot);
 
-    FMARunSyncTool(launchctl, @[@"unload", @"-w", plistPath], nil, nil);
-    FMARunSyncTool(launchctl, @[@"bootout", @"system", plistPath], nil, nil);
+    FMARunSyncTool(launchctl, @[@"bootout", FMADaemonServiceTarget()], nil, nil);
+    FMARunSyncTool(launchctl, @[@"bootout", @"system", FMAJBrootArgumentPath(jbroot, plistPath)], nil, nil);
     [[NSFileManager defaultManager] removeItemAtPath:plistPath error:nil];
     int count = FMAStopDaemonInternal(NO);
     FMAPrintJSON(@{@"ok": @YES, @"stoppedCount": @(count)});

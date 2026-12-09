@@ -244,6 +244,54 @@ static void testBugFixesRegression(void) {
     assertTrue(alert != nil && alert.triggered, "Inactive/deactivate SpringBoard event does not suppress fmfd alert");
 }
 
+static void testDaemonPushReceiptCorrelation(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700005000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 30;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    // fmfd logs the APNs receipt itself on iOS; it is push evidence, not an alert by itself.
+    FMADetectionResult *push = [engine processLogEventWithProcess:@"fmfd"
+                                                         subsystem:@"com.apple.icloud.fmfd"
+                                                          category:@"aps"
+                                                           message:@"Received APS message (topic: com.apple.icloud.fmfd.aps) : {}"
+                                                         timestamp:t0];
+    assertTrue(push != nil && !push.triggered, "Balanced: fmfd APS receipt alone does not trigger");
+
+    FMADetectionResult *locate = [engine processLogEventWithProcess:@"fmfd"
+                                                          subsystem:@"com.apple.icloud.fmfd"
+                                                           category:@"locate"
+                                                            message:@"Sending locate for friends: <handle>"
+                                                          timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(locate != nil && locate.triggered, "Balanced: fmfd APS receipt + locate activity triggers");
+    assertTrue([locate.trackType isEqualToString:kFMATrackTypeFriends], "APS receipt correlation classifies findMyFriends");
+}
+
+static void testCalibratedDaemonKeywords(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700006000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+
+    FMADetectionEngine *deviceEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *device = [deviceEngine processLogEventWithProcess:@"findmydeviced"
+                                                                subsystem:@"com.apple.icloud.findmydeviced"
+                                                                 category:@"framework"
+                                                                  message:@"Framework: startLocationMonitoringWith <token> forcePublish 1"
+                                                                timestamp:t0];
+    assertTrue(device != nil && device.triggered, "Balanced: startLocationMonitoring is a strong device signal");
+    assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice], "startLocationMonitoring classifies findMyDevice");
+
+    FMADetectionEngine *friendsEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *friends = [friendsEngine processLogEventWithProcess:@"fmfd"
+                                                                  subsystem:@"com.apple.icloud.fmfd"
+                                                                   category:@"command"
+                                                                    message:@"Updating refresh command(offerLocation, contextApp:{})"
+                                                                  timestamp:t0];
+    assertTrue(friends != nil && friends.triggered, "Balanced: offerLocation is a strong friends signal");
+    assertTrue([friends.trackType isEqualToString:kFMATrackTypeFriends], "offerLocation classifies findMyFriends");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         testStrictBalancedSensitiveFindMyDevice();
@@ -251,6 +299,8 @@ int main(int argc, const char * argv[]) {
         testSelfOpenSuppressionAndCooldown();
         testCustomNotificationRendering();
         testBugFixesRegression();
+        testDaemonPushReceiptCorrelation();
+        testCalibratedDaemonKeywords();
         printf("ALL DETECTION ENGINE TESTS PASSED\n");
     }
     return 0;

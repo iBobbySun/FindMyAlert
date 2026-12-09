@@ -253,14 +253,15 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     // Explicit strong remote locate commands bypass benign noise filtering
     NSArray<NSString *> *deviceStrongKeywords = @[
-        @"locatecommand", @"fmdlocate", @"startlocating", @"handleincomingmessage",
+        @"locatecommand", @"fmdlocate", @"startlocating", @"startlocationmonitoring",
+        @"handleincomingmessage",
         @"didreceivemessagefortopic", @"pushmessage", @"sendcurrentlocation",
         @"playsound", @"lostmode", @"remotelocate", @"fetchlocation"
     ];
     NSArray<NSString *> *friendsStrongKeywords = @[
         @"didreceivemessagefortopic", @"handlepush", @"refreshlocation",
         @"publishlocation", @"sendlocation", @"fetchlocation", @"locationrequest",
-        @"startlocating", @"fmfserver", @"locaterequest"
+        @"startlocating", @"offerlocation", @"fmfserver", @"locaterequest"
     ];
     NSArray<NSString *> *allStrongKeywords = [deviceStrongKeywords arrayByAddingObjectsFromArray:friendsStrongKeywords];
 
@@ -293,6 +294,27 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     }
 
     NSString *formattedLine = [NSString stringWithFormat:@"[%@] %@", process, msg];
+
+    // Remote push receipt logged by the Find My daemons themselves. On iOS the APS delivery for
+    // Find My is often logged by fmfd / findmydeviced (not only by apsd), for example:
+    //   "Received APS message (topic: com.apple.icloud.fmfd.aps) : {...}"
+    // Treat it as push evidence so a subsequent locate/refresh activity within the correlation
+    // window can trigger an alert.
+    if (isFindMyDaemon) {
+        NSArray<NSString *> *pushReceiptKeywords = @[
+            @"received aps message", @"received message for topic",
+            @"didreceivemessagefortopic", @"aps message on topic",
+            @"pushmessage", @"handlepush"
+        ];
+        if ([FMADetectionEngine string:msgLower containsAny:pushReceiptKeywords]) {
+            NSString *pushType = [procLower isEqualToString:@"findmydeviced"]
+                ? kFMATrackTypeDevice
+                : kFMATrackTypeFriends;
+            self.lastPushTime = now;
+            self.lastPushType = pushType;
+            self.lastPushLine = formattedLine;
+        }
+    }
 
     BOOL hitSignalA = NO;
     BOOL hitSignalBStrong = NO;

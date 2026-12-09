@@ -16,6 +16,8 @@
 	<true/>
 	<key>com.apple.private.logging.admin</key>
 	<true/>
+	<key>com.apple.private.logging.stream</key>
+	<true/>
 	<key>com.apple.private.usernotifications.bundle-identifiers</key>
 	<array>
 		<string>com.findmyalert.app</string>

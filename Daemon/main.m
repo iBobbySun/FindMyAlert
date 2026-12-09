@@ -22,6 +22,7 @@ typedef int (*FMAMemoryStatusControlFn)(uint32_t command, pid_t pid, uint32_t fl
 @property (nonatomic, assign) uint64_t alertsTriggered;
 @property (nonatomic, copy) NSString *lastError;
 @property (nonatomic, copy) NSString *lastDeliveryResult;
+@property (nonatomic, strong, nullable) NSDate *lastEventAt;
 @property (nonatomic, strong) dispatch_queue_t stateQueue;
 @end
 
@@ -89,6 +90,8 @@ static NSString *FMAISODateNow(NSDate *date) {
         @"streamActive": @(self.streamActive),
         @"eventsProcessed": @(self.eventsProcessed),
         @"alertsTriggered": @(self.alertsTriggered),
+        @"droppedEvents": @(self.logStream.droppedEventCount),
+        @"lastEventAt": self.lastEventAt ? FMAISODateNow(self.lastEventAt) : @"",
         @"lastError": self.lastError ?: @"",
         @"lastDeliveryResult": self.lastDeliveryResult ?: @""
     };
@@ -186,6 +189,7 @@ static NSString *FMAISODateNow(NSDate *date) {
 
         dispatch_async(strongSelf.stateQueue, ^{
             strongSelf.eventsProcessed += 1;
+            strongSelf.lastEventAt = [NSDate date];
             FMADetectionResult *result = [strongSelf.engine processLogEventWithProcess:process
                                                                              subsystem:subsystem
                                                                               category:category
