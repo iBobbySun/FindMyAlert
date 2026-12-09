@@ -204,14 +204,11 @@ struct NotificationSettingsView: View {
             .navigationTitle("通知内容定制")
         }
         .navigationViewStyle(.stack)
-        .onChange(of: controller.config) { _ in
-            controller.saveConfig()
-        }
     }
 
     private var bannerPreview: some View {
         let rendered = controller.config.renderPreview(
-            trackType: controller.config.useSeparateTemplates ? "findMyFriends" : "findMyFriends",
+            trackType: "findMyFriends",
             process: "fmfd",
             detail: "refreshLocation"
         )
@@ -225,7 +222,7 @@ struct NotificationSettingsView: View {
                             .font(.system(size: 11))
                             .foregroundColor(.white)
                     )
-                Text("查岗报警器")
+                Text("find my")
                     .font(.caption.bold())
                     .foregroundColor(.secondary)
                 Spacer()
@@ -234,8 +231,10 @@ struct NotificationSettingsView: View {
                     .foregroundColor(.secondary)
             }
 
-            Text(rendered.title.isEmpty ? "（未设置标题）" : rendered.title)
-                .font(.subheadline.bold())
+            if !rendered.title.isEmpty {
+                Text(rendered.title)
+                    .font(.subheadline.bold())
+            }
 
             if !rendered.subtitle.isEmpty {
                 Text(rendered.subtitle)
@@ -243,10 +242,16 @@ struct NotificationSettingsView: View {
                     .foregroundColor(.secondary)
             }
 
-            Text(rendered.body.isEmpty ? "（未设置正文）" : rendered.body)
-                .font(.subheadline)
-                .foregroundColor(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+            if !rendered.body.isEmpty {
+                Text(rendered.body)
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if rendered.title.isEmpty && rendered.subtitle.isEmpty {
+                Text("（未设置通知内容）")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
         }
         .padding(12)
         .background(Color(.tertiarySystemGroupedBackground))

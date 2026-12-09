@@ -81,23 +81,36 @@ static NSString *FMAISODateNow(NSDate *date) {
     [[NSFileManager defaultManager] removeItemAtPath:kFMADaemonPidPath error:nil];
 }
 
+- (void)writeStatusSnapshotOnQueue {
+    NSDictionary *status = @{
+        @"pid": @(getpid()),
+        @"startedAt": FMAISODateNow(self.startedAt),
+        @"updatedAt": FMAISODateNow([NSDate date]),
+        @"streamActive": @(self.streamActive),
+        @"eventsProcessed": @(self.eventsProcessed),
+        @"alertsTriggered": @(self.alertsTriggered),
+        @"lastError": self.lastError ?: @"",
+        @"lastDeliveryResult": self.lastDeliveryResult ?: @""
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:status options:NSJSONWritingPrettyPrinted error:nil];
+    if (data) {
+        [data writeToFile:kFMADaemonStatusPath atomically:YES];
+        chmod(kFMADaemonStatusPath.UTF8String, 0666);
+    }
+}
+
 - (void)writeStatusSnapshot {
     dispatch_async(self.stateQueue, ^{
-        NSDictionary *status = @{
-            @"pid": @(getpid()),
-            @"startedAt": FMAISODateNow(self.startedAt),
-            @"updatedAt": FMAISODateNow([NSDate date]),
-            @"streamActive": @(self.streamActive),
-            @"eventsProcessed": @(self.eventsProcessed),
-            @"alertsTriggered": @(self.alertsTriggered),
-            @"lastError": self.lastError ?: @"",
-            @"lastDeliveryResult": self.lastDeliveryResult ?: @""
-        };
-        NSData *data = [NSJSONSerialization dataWithJSONObject:status options:NSJSONWritingPrettyPrinted error:nil];
-        if (data) {
-            [data writeToFile:kFMADaemonStatusPath atomically:YES];
-            chmod(kFMADaemonStatusPath.UTF8String, 0666);
-        }
+        [self writeStatusSnapshotOnQueue];
+    });
+}
+
+- (void)performPeriodicMaintenance {
+    dispatch_async(self.stateQueue, ^{
+        [self writeStatusSnapshotOnQueue];
+        [FMANotifier trimRawLogsIfNeeded];
+        [FMANotifier trimEventsIfNeeded];
+        [FMANotifier trimDaemonLogIfNeeded];
     });
 }
 
@@ -109,24 +122,24 @@ static NSString *FMAISODateNow(NSDate *date) {
         if (prevDebug != newCfg.includeDebugLogs) {
             [self.logStream restartWithIncludeDebugLogs:newCfg.includeDebugLogs];
         }
-        [self writeStatusSnapshot];
+        [self writeStatusSnapshotOnQueue];
     });
 }
 
-- (NSDictionary *)sendTestNotificationNow {
+- (NSDictionary *)sendTestNotificationOnQueue {
     FMAConfig *cfg = [FMAConfig loadFromFile:kFMAConfigPath];
-    FMADetectionEngine *tmpEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    self.engine.config = cfg;
     NSString *title = nil;
     NSString *subtitle = nil;
     NSString *body = nil;
     NSDate *now = [NSDate date];
-    [tmpEngine renderNotificationForType:kFMATrackTypeFriends
-                                 process:@"fmfd"
-                                  detail:@"测试通知（模拟好友查找位置请求）"
-                               timestamp:now
-                                outTitle:&title
-                             outSubtitle:&subtitle
-                                 outBody:&body];
+    [self.engine renderNotificationForType:kFMATrackTypeFriends
+                                   process:@"fmfd"
+                                    detail:@"测试通知（模拟好友查找位置请求）"
+                                 timestamp:now
+                                  outTitle:&title
+                               outSubtitle:&subtitle
+                                   outBody:&body];
     NSDictionary *res = [FMANotifier deliverNotificationWithTitle:title
                                                          subtitle:subtitle
                                                              body:body
@@ -134,13 +147,27 @@ static NSString *FMAISODateNow(NSDate *date) {
     self.lastDeliveryResult = [res[@"success"] boolValue]
         ? @"ok"
         : (res[@"error"] ?: @"error");
-    [self writeStatusSnapshot];
+    [self writeStatusSnapshotOnQueue];
     return @{
         @"title": title ?: @"",
         @"subtitle": subtitle ?: @"",
         @"body": body ?: @"",
         @"delivery": res
     };
+}
+
+- (NSDictionary *)sendTestNotificationNow {
+    __block NSDictionary *out = nil;
+    dispatch_sync(self.stateQueue, ^{
+        out = [self sendTestNotificationOnQueue];
+    });
+    return out ?: @{};
+}
+
+- (void)sendTestNotificationAsync {
+    dispatch_async(self.stateQueue, ^{
+        [self sendTestNotificationOnQueue];
+    });
 }
 
 - (void)start {
@@ -200,7 +227,7 @@ static NSString *FMAISODateNow(NSDate *date) {
                                deliveredSubtitle:subtitle
                                    deliveredBody:body
                                   deliveryResult:delivery];
-                [strongSelf writeStatusSnapshot];
+                [strongSelf writeStatusSnapshotOnQueue];
             }
         });
     } statusCallback:^(BOOL active, NSString * _Nullable errorMessage) {
@@ -209,7 +236,7 @@ static NSString *FMAISODateNow(NSDate *date) {
         dispatch_async(strongSelf.stateQueue, ^{
             strongSelf.streamActive = active;
             strongSelf.lastError = errorMessage ?: @"";
-            [strongSelf writeStatusSnapshot];
+            [strongSelf writeStatusSnapshotOnQueue];
         });
     }];
 
@@ -232,7 +259,7 @@ static void FMADarwinNotificationCallback(CFNotificationCenterRef center,
     if ([notifName isEqualToString:kFMADarwinConfigChanged]) {
         [gRuntime reloadConfig];
     } else if ([notifName isEqualToString:kFMADarwinTestNotify]) {
-        [gRuntime sendTestNotificationNow];
+        [gRuntime sendTestNotificationAsync];
     }
 }
 
@@ -288,12 +315,11 @@ int main(int argc, char *argv[]) {
         });
         dispatch_resume(sigintSrc);
 
-        // Periodic heartbeat & raw log trim every 15s
+        // Periodic heartbeat & log/event trim every 15s (serialized on stateQueue)
         dispatch_source_t heartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_timer(heartbeatTimer, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), 15 * NSEC_PER_SEC, 2 * NSEC_PER_SEC);
         dispatch_source_set_event_handler(heartbeatTimer, ^{
-            [gRuntime writeStatusSnapshot];
-            [FMANotifier trimRawLogsIfNeeded];
+            [gRuntime performPeriodicMaintenance];
         });
         dispatch_resume(heartbeatTimer);
 

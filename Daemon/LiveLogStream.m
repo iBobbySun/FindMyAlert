@@ -41,6 +41,7 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
 @property (nonatomic, assign) BOOL shouldRun;
 @property (nonatomic, assign) BOOL includeDebugLogs;
 @property (nonatomic, assign) NSTimeInterval retryDelay;
+@property (nonatomic, assign) uint64_t streamGeneration;
 @property (nonatomic, copy) FMALogEventCallback eventCallback;
 @property (nonatomic, copy, nullable) FMAStreamStatusCallback statusCallback;
 @property (nonatomic, strong) dispatch_queue_t streamQueue;
@@ -93,7 +94,7 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
 - (void)stop {
     dispatch_async(self.streamQueue, ^{
         self.shouldRun = NO;
-        [self teardownStreamOnQueue];
+        [self teardownStreamOnQueueNotify:YES];
     });
 }
 
@@ -103,13 +104,14 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
         if (!self.shouldRun) {
             return;
         }
-        [self teardownStreamOnQueue];
+        [self teardownStreamOnQueueNotify:NO];
         self.retryDelay = 2.0;
         [self startStreamOnQueue];
     });
 }
 
-- (void)teardownStreamOnQueue {
+- (void)teardownStreamOnQueueNotify:(BOOL)notify {
+    self.streamGeneration += 1;
     if (self.liveStream) {
         if ([self.liveStream respondsToSelector:@selector(invalidate)]) {
             [self.liveStream invalidate];
@@ -118,7 +120,7 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
     }
     self.liveStore = nil;
     self.isActive = NO;
-    if (self.statusCallback) {
+    if (notify && self.statusCallback) {
         self.statusCallback(NO, nil);
     }
 }
@@ -131,18 +133,24 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
     if (!self.shouldRun) {
         return;
     }
+    uint64_t gen = self.streamGeneration;
     NSTimeInterval delay = self.retryDelay;
     self.retryDelay = MIN(self.retryDelay * 2.0, 10.0);
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), self.streamQueue, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.shouldRun) return;
+        if (!strongSelf || !strongSelf.shouldRun || strongSelf.streamGeneration != gen) return;
         [strongSelf startStreamOnQueue];
     });
 }
 
 - (void)startStreamOnQueue {
     if (!self.shouldRun) return;
+
+    [self teardownStreamOnQueueNotify:NO];
+    self.streamGeneration += 1;
+    uint64_t gen = self.streamGeneration;
+    dispatch_queue_t queue = self.streamQueue;
 
     NSString *loadErr = nil;
     if (![self ensureFrameworkLoaded:&loadErr]) {
@@ -166,9 +174,9 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
 
     __weak typeof(self) weakSelf = self;
     [store prepareWithCompletionHandler:^(id source, NSError * _Nullable error) {
-        dispatch_async(self.streamQueue, ^{
+        dispatch_async(queue, ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.shouldRun) return;
+            if (!strongSelf || !strongSelf.shouldRun || strongSelf.streamGeneration != gen) return;
 
             if (error || !source) {
                 NSString *msg = error ? error.localizedDescription : @"prepareWithCompletionHandler 返回空 source";
@@ -190,35 +198,44 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
             }
 
             if ([stream respondsToSelector:@selector(setQueue:)]) {
-                [stream setQueue:strongSelf.streamQueue];
+                [stream setQueue:queue];
             }
 
-            // Simple process-only predicate safe across iOS 15.x
+            // Narrow high-volume daemons (SpringBoard, locationd, apsd, runningboardd) at kernel/predicate level
             NSPredicate *predicate = [NSPredicate predicateWithFormat:
-                @"process == 'apsd' OR process == 'fmfd' OR process == 'findmydeviced' OR "
-                 "process == 'findmylocateagent' OR process == 'findmybeaconingd' OR "
-                 "process == 'locationd' OR process == 'FindMy' OR process == 'SpringBoard'"];
+                @"process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR "
+                 "(process == 'apsd' AND (eventMessage CONTAINS[c] 'fmip' OR eventMessage CONTAINS[c] 'fmf' OR eventMessage CONTAINS[c] 'findmy' OR eventMessage CONTAINS[c] 'fmd')) OR "
+                 "(process == 'locationd' AND (eventMessage CONTAINS[c] 'fmfd' OR eventMessage CONTAINS[c] 'findmydeviced' OR eventMessage CONTAINS[c] 'findmylocateagent')) OR "
+                 "((process == 'SpringBoard' OR process == 'runningboardd') AND eventMessage CONTAINS[c] 'com.apple.findmy')"];
             if ([stream respondsToSelector:@selector(setFilterPredicate:)]) {
-                [stream setFilterPredicate:predicate];
+                @try {
+                    [stream setFilterPredicate:predicate];
+                } @catch (NSException *ex) {
+                    NSPredicate *fallback = [NSPredicate predicateWithFormat:
+                        @"process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR process == 'apsd'"];
+                    @try {
+                        [stream setFilterPredicate:fallback];
+                    } @catch (NSException *ignored) {}
+                }
             }
 
             [stream setEventHandler:^(id<FMAOSLogEventProxy> event) {
-                if (!event || !strongSelf.eventCallback) return;
+                __strong typeof(weakSelf) innerSelf = weakSelf;
+                if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen || !event || !innerSelf.eventCallback) return;
                 NSString *proc = [event respondsToSelector:@selector(process)] ? [event process] : nil;
                 if (proc.length == 0) return;
                 NSString *sub = [event respondsToSelector:@selector(subsystem)] ? [event subsystem] : nil;
                 NSString *cat = [event respondsToSelector:@selector(category)] ? [event category] : nil;
                 NSString *msg = [event respondsToSelector:@selector(composedMessage)] ? [event composedMessage] : nil;
                 NSDate *dt = [event respondsToSelector:@selector(date)] ? [event date] : nil;
-                strongSelf.eventCallback(proc, sub, cat, msg, dt);
+                innerSelf.eventCallback(proc, sub, cat, msg, dt);
             }];
 
             if ([stream respondsToSelector:@selector(setInvalidationHandler:)]) {
                 [stream setInvalidationHandler:^(NSInteger reason, id info) {
-                    __strong typeof(weakSelf) innerSelf = weakSelf;
-                    if (!innerSelf) return;
-                    dispatch_async(innerSelf.streamQueue, ^{
-                        if (!innerSelf.shouldRun) return;
+                    dispatch_async(queue, ^{
+                        __strong typeof(weakSelf) innerSelf = weakSelf;
+                        if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen) return;
                         innerSelf.liveStream = nil;
                         NSString *reasonStr = [NSString stringWithFormat:@"日志流被系统中断 (reason=%ld)", (long)reason];
                         [innerSelf scheduleReconnectOnQueueWithError:reasonStr];

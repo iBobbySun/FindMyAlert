@@ -63,8 +63,31 @@ struct AlertConfig: Codable, Equatable {
     var sensitivity: Int = DetectionSensitivity.balanced.rawValue
     var cooldownSeconds: Double = 30
     var ignoreSelfFindMy: Bool = true
-    var includeDebugLogs: Bool = true
+    var includeDebugLogs: Bool = false
     var extraKeywords: [String] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = AlertConfig()
+        notificationTitle = try container.decodeIfPresent(String.self, forKey: .notificationTitle) ?? defaults.notificationTitle
+        notificationSubtitle = try container.decodeIfPresent(String.self, forKey: .notificationSubtitle) ?? defaults.notificationSubtitle
+        notificationBody = try container.decodeIfPresent(String.self, forKey: .notificationBody) ?? defaults.notificationBody
+        useSeparateTemplates = try container.decodeIfPresent(Bool.self, forKey: .useSeparateTemplates) ?? defaults.useSeparateTemplates
+        deviceTitle = try container.decodeIfPresent(String.self, forKey: .deviceTitle) ?? defaults.deviceTitle
+        deviceBody = try container.decodeIfPresent(String.self, forKey: .deviceBody) ?? defaults.deviceBody
+        friendsTitle = try container.decodeIfPresent(String.self, forKey: .friendsTitle) ?? defaults.friendsTitle
+        friendsBody = try container.decodeIfPresent(String.self, forKey: .friendsBody) ?? defaults.friendsBody
+        soundEnabled = try container.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? defaults.soundEnabled
+        timeSensitive = try container.decodeIfPresent(Bool.self, forKey: .timeSensitive) ?? defaults.timeSensitive
+        systemAlertFallback = try container.decodeIfPresent(Bool.self, forKey: .systemAlertFallback) ?? defaults.systemAlertFallback
+        sensitivity = try container.decodeIfPresent(Int.self, forKey: .sensitivity) ?? defaults.sensitivity
+        cooldownSeconds = try container.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? defaults.cooldownSeconds
+        ignoreSelfFindMy = try container.decodeIfPresent(Bool.self, forKey: .ignoreSelfFindMy) ?? defaults.ignoreSelfFindMy
+        includeDebugLogs = try container.decodeIfPresent(Bool.self, forKey: .includeDebugLogs) ?? defaults.includeDebugLogs
+        extraKeywords = try container.decodeIfPresent([String].self, forKey: .extraKeywords) ?? defaults.extraKeywords
+    }
 
     static let presets: [NotificationPreset] = [
         NotificationPreset(
@@ -111,11 +134,15 @@ struct AlertConfig: Codable, Equatable {
 
     static func load() -> AlertConfig {
         ensureDirectory()
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: FMAPaths.configPath)),
-              let decoded = try? JSONDecoder().decode(AlertConfig.self, from: data) else {
+        guard FileManager.default.fileExists(atPath: FMAPaths.configPath) else {
             let def = AlertConfig()
             def.save(notifyDaemon: false)
             return def
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: FMAPaths.configPath)),
+              let decoded = try? JSONDecoder().decode(AlertConfig.self, from: data) else {
+            // Preserve user's existing file on disk instead of overwriting on partial decode failures
+            return AlertConfig()
         }
         return decoded
     }
@@ -158,6 +185,20 @@ struct AlertConfig: Codable, Equatable {
         )
     }
 
+    private static let timeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "HH:mm:ss"
+        return fmt
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return fmt
+    }()
+
     private func replacePlaceholders(_ template: String,
                                      trackType: String,
                                      process: String,
@@ -171,18 +212,10 @@ struct AlertConfig: Codable, Equatable {
         default: typeDisplay = "查找位置"
         }
 
-        let timeFmt = DateFormatter()
-        timeFmt.locale = Locale(identifier: "en_US_POSIX")
-        timeFmt.dateFormat = "HH:mm:ss"
-
-        let dateFmt = DateFormatter()
-        dateFmt.locale = Locale(identifier: "en_US_POSIX")
-        dateFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
-
         return template
             .replacingOccurrences(of: "{type}", with: typeDisplay)
-            .replacingOccurrences(of: "{time}", with: timeFmt.string(from: date))
-            .replacingOccurrences(of: "{date}", with: dateFmt.string(from: date))
+            .replacingOccurrences(of: "{time}", with: AlertConfig.timeFormatter.string(from: date))
+            .replacingOccurrences(of: "{date}", with: AlertConfig.dateFormatter.string(from: date))
             .replacingOccurrences(of: "{process}", with: process)
             .replacingOccurrences(of: "{detail}", with: detail)
     }

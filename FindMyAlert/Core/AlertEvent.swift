@@ -32,20 +32,35 @@ struct AlertEvent: Codable, Identifiable, Equatable {
         }
     }
 
+    private static let isoFracFormatter: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fmt
+    }()
+
+    private static let isoPlainFormatter: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        return fmt
+    }()
+
+    private static let eventTimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm:ss"
+        return fmt
+    }()
+
+    static func parseISO(_ value: String) -> Date? {
+        isoFracFormatter.date(from: value) ?? isoPlainFormatter.date(from: value)
+    }
+
     var parsedDate: Date? {
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = isoFrac.date(from: timestamp) { return d }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: timestamp)
+        AlertEvent.parseISO(timestamp)
     }
 
     var formattedTime: String {
         guard let d = parsedDate else { return timestamp }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm:ss"
-        return fmt.string(from: d)
+        return AlertEvent.eventTimeFormatter.string(from: d)
     }
 
     static func loadAll() -> [AlertEvent] {
@@ -55,8 +70,9 @@ struct AlertEvent: Codable, Identifiable, Equatable {
         let decoder = JSONDecoder()
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
         var items: [AlertEvent] = []
-        items.reserveCapacity(lines.count)
-        for line in lines {
+        let recent = lines.suffix(500)
+        items.reserveCapacity(recent.count)
+        for line in recent {
             if let data = line.data(using: .utf8),
                let ev = try? decoder.decode(AlertEvent.self, from: data) {
                 items.append(ev)
@@ -74,14 +90,15 @@ struct RawLogEntry: Codable, Identifiable, Equatable {
     let category: String
     let message: String
 
-    var formattedTime: String {
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = isoFrac.date(from: timestamp) ?? ISO8601DateFormatter().date(from: timestamp)
-        guard let d = date else { return timestamp }
+    private static let rawTimeFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
-        return fmt.string(from: d)
+        return fmt
+    }()
+
+    var formattedTime: String {
+        guard let d = AlertEvent.parseISO(timestamp) else { return timestamp }
+        return RawLogEntry.rawTimeFormatter.string(from: d)
     }
 
     static func loadRecent() -> [RawLogEntry] {
@@ -122,6 +139,9 @@ struct RoothideStatus: Codable, Equatable {
     let detected: Bool
     let jbroot: String
     let installed: Bool
+    let stale: Bool?
 
-    static let empty = RoothideStatus(detected: false, jbroot: "", installed: false)
+    var isStale: Bool { stale ?? false }
+
+    static let empty = RoothideStatus(detected: false, jbroot: "", installed: false, stale: false)
 }

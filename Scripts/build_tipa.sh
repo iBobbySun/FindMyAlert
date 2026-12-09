@@ -3,12 +3,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT_DIR="$(pwd)"
-VERSION="1.0.0"
 APP_NAME="FindMyAlert"
 BUILD_DIR="$ROOT_DIR/build"
 DERIVED_DIR="$BUILD_DIR/DerivedData"
 STAGE_APP="$BUILD_DIR/$APP_NAME.app"
-TIPA_PATH="$BUILD_DIR/${APP_NAME}_v${VERSION}.tipa"
 
 if ! command -v ldid >/dev/null 2>&1; then
     echo "Error: ldid not found. Install via: brew install ldid"
@@ -32,6 +30,8 @@ xcodebuild -project "$ROOT_DIR/FindMyAlert.xcodeproj" \
 
 DD_APP="$DERIVED_DIR/Build/Products/Release-iphoneos/$APP_NAME.app"
 cp -R "$DD_APP" "$STAGE_APP"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGE_APP/Info.plist")"
+TIPA_PATH="$BUILD_DIR/${APP_NAME}_v${VERSION}.tipa"
 
 # Remove Xcode signature / debug artifacts
 rm -rf "$STAGE_APP/_CodeSignature" "$STAGE_APP/embedded.mobileprovision"

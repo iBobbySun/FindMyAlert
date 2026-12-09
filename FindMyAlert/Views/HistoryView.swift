@@ -19,6 +19,7 @@ struct HistoryView: View {
                     Text("全部").tag("all")
                     Text("查找设备").tag("findMyDevice")
                     Text("查找朋友").tag("findMyFriends")
+                    Text("其他").tag("findMyGeneric")
                 }
                 .pickerStyle(SegmentedPickerStyle())
                 .padding(.horizontal)
@@ -77,7 +78,7 @@ struct HistoryView: View {
                                     Image(systemName: event.deliverySuccess ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                                         .font(.caption2)
                                         .foregroundColor(event.deliverySuccess ? .green : .orange)
-                                    Text(event.deliverySuccess ? "通知已发送" : "守护进程直发异常（由 App 接力或仅记录）")
+                                    Text(event.deliverySuccess ? "通知已发送" : "守护进程直发异常（App 在前台时接力补发）")
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                 }
@@ -133,7 +134,7 @@ private struct EventDetailSheet: View {
                 }
 
                 Section(header: Text("命中的系统日志特征")) {
-                    ForEach(event.matchedLines, id: \.self) { line in
+                    ForEach(Array(event.matchedLines.enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)

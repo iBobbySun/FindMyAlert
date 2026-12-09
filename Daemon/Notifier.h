@@ -25,6 +25,8 @@ NS_ASSUME_NONNULL_BEGIN
                   timestamp:(nullable NSDate *)timestamp;
 
 + (void)trimRawLogsIfNeeded;
++ (void)trimEventsIfNeeded;
++ (void)trimDaemonLogIfNeeded;
 
 @end
 

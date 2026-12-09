@@ -51,7 +51,7 @@ struct DashboardView: View {
                 .padding()
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("查岗报警器")
+            .navigationTitle("find my")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(action: { controller.refreshAll() }) {
@@ -73,7 +73,7 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("系统通知权限未开启")
                         .font(.subheadline.bold())
-                    Text("请前往系统设置允许「查岗报警器」发送通知")
+                    Text("请前往系统设置允许「find my」发送通知")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -241,18 +241,24 @@ struct DashboardView: View {
                 Label("Dopamine roothide 开机自启", systemImage: "bolt.shield.fill")
                     .font(.subheadline.bold())
                 Spacer()
-                Text(controller.roothideStatus.detected ? (controller.roothideStatus.installed ? "已安装" : "未安装") : "未检测到 jbroot")
+                Text(controller.roothideStatus.detected ? (controller.roothideStatus.isStale ? "配置失效" : (controller.roothideStatus.installed ? "已安装" : "未安装")) : "未检测到 jbroot")
                     .font(.caption.bold())
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(controller.roothideStatus.installed ? Color.green.opacity(0.15) : Color.secondary.opacity(0.15))
-                    .foregroundColor(controller.roothideStatus.installed ? .green : .secondary)
+                    .background(controller.roothideStatus.isStale ? Color.orange.opacity(0.15) : (controller.roothideStatus.installed ? Color.green.opacity(0.15) : Color.secondary.opacity(0.15)))
+                    .foregroundColor(controller.roothideStatus.isStale ? .orange : (controller.roothideStatus.installed ? .green : .secondary))
                     .cornerRadius(6)
             }
 
-            Text("在越狱状态下可将监控守护进程注册到 roothide LaunchDaemons，实现重启越狱或注销后自动后台运行，无需打开 App。")
+            Text("在越狱状态下可将监控守护进程注册到 roothide LaunchDaemons，实现重启越狱或注销后自动后台运行，无需打开 App。注意：在 TrollStore 中卸载 App 前，请先卸载开机自启。")
                 .font(.caption)
                 .foregroundColor(.secondary)
+
+            if controller.roothideStatus.isStale {
+                Text("检测到开机自启路径已失效，请点击下方卸载并重新安装。")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            }
 
             if controller.roothideStatus.detected {
                 HStack(spacing: 10) {

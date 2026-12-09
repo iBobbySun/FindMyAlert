@@ -12,9 +12,10 @@ struct FindMyAlertApp: App {
                 .environmentObject(controller)
                 .environmentObject(notificationManager)
                 .onAppear {
-                    notificationManager.refreshAuthorizationStatus()
-                    if notificationManager.authorizationStatus == .notDetermined {
-                        notificationManager.requestAuthorization()
+                    notificationManager.refreshAuthorizationStatus { status in
+                        if status == .notDetermined {
+                            notificationManager.requestAuthorization()
+                        }
                     }
                     controller.refreshAll()
                 }

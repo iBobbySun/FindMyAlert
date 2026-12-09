@@ -1,6 +1,6 @@
-# FindMyAlert (查岗报警器)
+# find my (FindMyAlert)
 
-面向 **iOS 15.4（Dopamine roothide 越狱 + TrollStore）** 的独立查岗监控 App。
+面向 **iOS 15.4（Dopamine roothide 越狱 + TrollStore）** 的独立查找监听通知 App（主屏幕显示名称为 **find my**）。
 实时监听系统「查找我的 iPhone」（`findmydeviced`）与「查找朋友」（`fmfd` / `findmylocateagent`）触发的远程定位链路，并由本独立 App 发出**完全自定义内容**的系统通知。
 
 ## 核心特性
@@ -32,13 +32,14 @@ clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Te
 bash Scripts/build_tipa.sh
 ```
 
-构建产物：`build/FindMyAlert_v1.0.0.tipa`
+构建产物：`build/FindMyAlert_v1.0.1.tipa`
 
 ## 真机安装与使用（iOS 15.4 Dopamine roothide）
 
-1. 将 `build/FindMyAlert_v1.0.0.tipa` 发送到手机，使用 **TrollStore** 安装。
-2. 首次打开 **查岗报警器**：
-   - 允许通知权限（建议在「系统设置 → 通知 → 查岗报警器」确认横幅、锁屏、声音、时效性通知均开启）。
+1. 将 `build/FindMyAlert_v1.0.1.tipa` 发送到手机，使用 **TrollStore** 安装。
+2. 首次打开 **find my**：
+   - 允许通知权限（建议在「系统设置 → 通知 → find my」确认横幅、锁屏、声音、时效性通知均开启）。
 3. 在 **通知设置** 标签页定制你希望显示的通知标题/副标题/正文（支持快捷伪装模板），分别点击「发送 App 测试通知」与「由后台守护进程发送测试通知」确认弹窗正常。
 4. 在 **监控** 标签页点击「启动后台监控」；如需开机自启，点击「安装 LaunchDaemon 自启」。
+   - **注意**：如需在 TrollStore 中卸载 App，请先在 **监控** 标签页点击「卸载开机自启」。
 5. 用另一台设备通过「查找」定位本机进行实测；可在 **实时日志** 标签页查看命中的系统日志并调整灵敏度（`严格防误报` / `标准推荐` / `高灵敏度`）。

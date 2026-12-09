@@ -1,7 +1,10 @@
 #import <Foundation/Foundation.h>
+#import <errno.h>
 #import <fcntl.h>
+#import <poll.h>
 #import <signal.h>
 #import <spawn.h>
+#import <string.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <sys/wait.h>
@@ -18,6 +21,11 @@ static NSString * const kFMAEventsPath = @"/var/mobile/Library/Preferences/FindM
 static NSString * const kFMARawLogsPath = @"/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl";
 static NSString * const kFMADaemonStatusPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json";
 static NSString * const kFMADaemonLabel = @"com.findmyalert.daemon";
+static NSString * const kFMADaemonExecName = @"FindMyAlertDaemon";
+
+static const size_t kFMAMaxDaemonLogBytes = 512 * 1024;
+static const size_t kFMADaemonLogKeepBytes = 64 * 1024;
+static const NSTimeInterval kFMASyncToolTimeoutSeconds = 15.0;
 
 extern char **environ;
 
@@ -45,6 +53,45 @@ static BOOL FMAIsProcessAlive(pid_t pid) {
     return (kill(pid, 0) == 0 || errno == EPERM);
 }
 
+static int FMAGetMaxArgSize(void) {
+    int maxArgSize = 4096;
+    size_t sz = sizeof(maxArgSize);
+    if (sysctl((int[]){ CTL_KERN, KERN_ARGMAX }, 2, &maxArgSize, &sz, NULL, 0) != 0 || maxArgSize <= (int)sizeof(int)) {
+        return 4096;
+    }
+    return maxArgSize;
+}
+
+static NSString * _Nullable FMAProcessExecNameForPidWithMaxArg(pid_t pid, int maxArgSize) {
+    if (pid <= 1 || maxArgSize <= (int)sizeof(int)) return nil;
+    size_t argLen = (size_t)maxArgSize;
+    char *buf = malloc(argLen);
+    if (!buf) return nil;
+
+    NSString *execName = nil;
+    if (sysctl((int[]){ CTL_KERN, KERN_PROCARGS2, pid }, 3, buf, &argLen, NULL, 0) == 0 && argLen > sizeof(int)) {
+        const char *pathPtr = buf + sizeof(int);
+        size_t maxLen = argLen - sizeof(int);
+        size_t pathLen = strnlen(pathPtr, maxLen);
+        if (pathLen > 0) {
+            NSString *path = [[NSString alloc] initWithBytes:pathPtr length:pathLen encoding:NSUTF8StringEncoding];
+            execName = path.lastPathComponent;
+        }
+    }
+    free(buf);
+    return execName;
+}
+
+static NSString * _Nullable FMAProcessExecNameForPid(pid_t pid) {
+    return FMAProcessExecNameForPidWithMaxArg(pid, FMAGetMaxArgSize());
+}
+
+static BOOL FMAIsProcessMatchingName(pid_t pid, NSString *execName) {
+    if (!FMAIsProcessAlive(pid)) return NO;
+    NSString *actual = FMAProcessExecNameForPid(pid);
+    return (actual != nil && [actual isEqualToString:execName]);
+}
+
 static pid_t FMAReadDaemonPid(void) {
     NSString *content = [NSString stringWithContentsOfFile:kFMADaemonPidPath encoding:NSUTF8StringEncoding error:nil];
     if (!content) return -1;
@@ -64,40 +111,277 @@ static void FMAEnumerateMatchingProcesses(NSString *execName, void (^block)(pid_
         return;
     }
 
-    int maxArgSize = 4096;
-    size_t sz = sizeof(maxArgSize);
-    sysctl((int[]){ CTL_KERN, KERN_ARGMAX }, 2, &maxArgSize, &sz, NULL, 0);
-
+    int maxArgSize = FMAGetMaxArgSize();
     int count = (int)(length / sizeof(struct kinfo_proc));
     for (int i = 0; i < count; i++) {
         pid_t pid = info[i].kp_proc.p_pid;
         if (pid <= 1) continue;
-        size_t argLen = (size_t)maxArgSize;
-        char *buf = malloc(argLen);
-        if (!buf) continue;
-        if (sysctl((int[]){ CTL_KERN, KERN_PROCARGS2, pid }, 3, buf, &argLen, NULL, 0) == 0) {
-            if (argLen > sizeof(int)) {
-                NSString *path = [NSString stringWithUTF8String:(buf + sizeof(int))];
-                if ([path.lastPathComponent isEqualToString:execName]) {
-                    block(pid);
-                }
-            }
+        NSString *actual = FMAProcessExecNameForPidWithMaxArg(pid, maxArgSize);
+        if (actual != nil && [actual isEqualToString:execName]) {
+            block(pid);
         }
-        free(buf);
     }
     free(info);
 }
 
 static pid_t FMAFindRunningDaemonPid(void) {
     pid_t pid = FMAReadDaemonPid();
-    if (FMAIsProcessAlive(pid)) {
-        return pid;
+    if (pid > 1) {
+        if (FMAIsProcessMatchingName(pid, kFMADaemonExecName)) {
+            return pid;
+        }
+        // Remove stale PID file (process exited or PID reused by another executable)
+        [[NSFileManager defaultManager] removeItemAtPath:kFMADaemonPidPath error:nil];
     }
     __block pid_t found = -1;
-    FMAEnumerateMatchingProcesses(@"FindMyAlertDaemon", ^(pid_t p) {
+    FMAEnumerateMatchingProcesses(kFMADaemonExecName, ^(pid_t p) {
         if (found <= 0) found = p;
     });
     return found;
+}
+
+static int FMARunSyncTool(NSString *execPath, NSArray<NSString *> *args, NSString * _Nullable * _Nullable stdOut, NSString * _Nullable * _Nullable stdErr) {
+    NSMutableArray<NSString *> *argvM = [NSMutableArray arrayWithObject:execPath];
+    if (args) {
+        [argvM addObjectsFromArray:args];
+    }
+    char **cArgs = malloc((argvM.count + 1) * sizeof(char *));
+    if (!cArgs) return ENOMEM;
+    for (NSUInteger i = 0; i < argvM.count; i++) {
+        cArgs[i] = strdup(argvM[i].UTF8String);
+    }
+    cArgs[argvM.count] = NULL;
+
+    int outPipe[2] = {-1, -1};
+    int errPipe[2] = {-1, -1};
+    if (pipe(outPipe) != 0 || pipe(errPipe) != 0) {
+        if (outPipe[0] >= 0) { close(outPipe[0]); close(outPipe[1]); }
+        if (errPipe[0] >= 0) { close(errPipe[0]); close(errPipe[1]); }
+        for (NSUInteger i = 0; i < argvM.count; i++) free(cArgs[i]);
+        free(cArgs);
+        return errno;
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, outPipe[0]);
+    posix_spawn_file_actions_addclose(&actions, outPipe[1]);
+    posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, errPipe[0]);
+    posix_spawn_file_actions_addclose(&actions, errPipe[1]);
+
+    pid_t pid = 0;
+    int err = posix_spawn(&pid, execPath.UTF8String, &actions, NULL, cArgs, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    for (NSUInteger i = 0; i < argvM.count; i++) free(cArgs[i]);
+    free(cArgs);
+
+    close(outPipe[1]);
+    close(errPipe[1]);
+
+    if (err != 0) {
+        close(outPipe[0]);
+        close(errPipe[0]);
+        return err;
+    }
+
+    fcntl(outPipe[0], F_SETFL, fcntl(outPipe[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(errPipe[0], F_SETFL, fcntl(errPipe[0], F_GETFL, 0) | O_NONBLOCK);
+
+    NSMutableData *outBuf = [NSMutableData data];
+    NSMutableData *errBuf = [NSMutableData data];
+    BOOL outOpen = YES;
+    BOOL errOpen = YES;
+    BOOL timedOut = NO;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:kFMASyncToolTimeoutSeconds];
+    uint8_t tmp[4096];
+
+    while (outOpen || errOpen) {
+        NSTimeInterval remaining = [deadline timeIntervalSinceNow];
+        if (remaining <= 0) {
+            timedOut = YES;
+            break;
+        }
+
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        int outIdx = -1;
+        int errIdx = -1;
+        if (outOpen) {
+            outIdx = (int)nfds;
+            fds[nfds].fd = outPipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (errOpen) {
+            errIdx = (int)nfds;
+            fds[nfds].fd = errPipe[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int timeoutMs = (int)MIN(200.0, remaining * 1000.0);
+        if (timeoutMs < 1) timeoutMs = 1;
+        int pr = poll(fds, nfds, timeoutMs);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+
+        if (outIdx >= 0 && (fds[outIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            while (1) {
+                ssize_t n = read(outPipe[0], tmp, sizeof(tmp));
+                if (n > 0) {
+                    [outBuf appendBytes:tmp length:(NSUInteger)n];
+                } else if (n == 0) {
+                    outOpen = NO;
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    outOpen = NO;
+                    break;
+                }
+            }
+        }
+
+        if (errIdx >= 0 && (fds[errIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            while (1) {
+                ssize_t n = read(errPipe[0], tmp, sizeof(tmp));
+                if (n > 0) {
+                    [errBuf appendBytes:tmp length:(NSUInteger)n];
+                } else if (n == 0) {
+                    errOpen = NO;
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    errOpen = NO;
+                    break;
+                }
+            }
+        }
+    }
+
+    close(outPipe[0]);
+    close(errPipe[0]);
+
+    if (timedOut) {
+        kill(pid, SIGKILL);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+
+    if (timedOut) {
+        const char *msg = "\n[timeout after 15s]";
+        [errBuf appendBytes:msg length:strlen(msg)];
+    }
+
+    if (stdOut) *stdOut = [[NSString alloc] initWithData:outBuf encoding:NSUTF8StringEncoding] ?: @"";
+    if (stdErr) *stdErr = [[NSString alloc] initWithData:errBuf encoding:NSUTF8StringEncoding] ?: @"";
+    if (timedOut) return -2;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static NSString * _Nullable FMAFindRoothideJBRoot(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *containerBase = @"/var/containers/Bundle/Application";
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:containerBase error:nil];
+    for (NSString *item in items) {
+        if ([item hasPrefix:@".jbroot-"]) {
+            NSString *candidate = [containerBase stringByAppendingPathComponent:item];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:candidate isDirectory:&isDir] && isDir) {
+                return candidate;
+            }
+        }
+    }
+    return nil;
+}
+
+static NSString *FMALaunchDaemonPlistPath(NSString *jbroot) {
+    return [[jbroot stringByAppendingPathComponent:@"Library/LaunchDaemons"]
+            stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", kFMADaemonLabel]];
+}
+
+static NSString *FMAFindLaunchctl(NSString *jbroot) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *launchctl = [jbroot stringByAppendingPathComponent:@"usr/bin/launchctl"];
+    if ([fm isExecutableFileAtPath:launchctl]) return launchctl;
+    launchctl = [jbroot stringByAppendingPathComponent:@"bin/launchctl"];
+    if ([fm isExecutableFileAtPath:launchctl]) return launchctl;
+    return @"/bin/launchctl";
+}
+
+static void FMATruncateDaemonLogIfNeeded(void) {
+    struct stat st;
+    if (stat(kFMADaemonLogPath.UTF8String, &st) != 0) return;
+    if (st.st_size <= (off_t)kFMAMaxDaemonLogBytes) return;
+
+    NSData *data = [NSData dataWithContentsOfFile:kFMADaemonLogPath];
+    if (!data || data.length <= kFMAMaxDaemonLogBytes) return;
+    NSRange tailRange = NSMakeRange(data.length - kFMADaemonLogKeepBytes, kFMADaemonLogKeepBytes);
+    NSData *tail = [data subdataWithRange:tailRange];
+    [tail writeToFile:kFMADaemonLogPath atomically:YES];
+    chmod(kFMADaemonLogPath.UTF8String, 0666);
+}
+
+static int FMAStopDaemonInternal(BOOL unloadLaunchd) {
+    if (unloadLaunchd) {
+        NSString *jbroot = FMAFindRoothideJBRoot();
+        if (jbroot) {
+            NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
+            if ([[NSFileManager defaultManager] fileExistsAtPath:plistPath]) {
+                NSString *launchctl = FMAFindLaunchctl(jbroot);
+                // Unload without -w so boot autostart plist remains enabled across reboots
+                FMARunSyncTool(launchctl, @[@"unload", plistPath], nil, nil);
+                FMARunSyncTool(launchctl, @[@"bootout", @"system", plistPath], nil, nil);
+            }
+        }
+    }
+
+    NSMutableArray<NSNumber *> *targets = [NSMutableArray array];
+    pid_t pidFromFile = FMAReadDaemonPid();
+    if (FMAIsProcessMatchingName(pidFromFile, kFMADaemonExecName)) {
+        [targets addObject:@(pidFromFile)];
+    }
+    FMAEnumerateMatchingProcesses(kFMADaemonExecName, ^(pid_t p) {
+        if (![targets containsObject:@(p)]) {
+            [targets addObject:@(p)];
+        }
+    });
+
+    for (NSNumber *num in targets) {
+        kill((pid_t)[num intValue], SIGTERM);
+    }
+
+    for (int i = 0; i < 20; i++) {
+        BOOL anyAlive = NO;
+        for (NSNumber *num in targets) {
+            pid_t p = (pid_t)[num intValue];
+            if (FMAIsProcessMatchingName(p, kFMADaemonExecName)) {
+                anyAlive = YES;
+                break;
+            }
+        }
+        if (!anyAlive) break;
+        usleep(100000);
+    }
+
+    for (NSNumber *num in targets) {
+        pid_t p = (pid_t)[num intValue];
+        if (FMAIsProcessMatchingName(p, kFMADaemonExecName)) {
+            kill(p, SIGKILL);
+        }
+    }
+
+    [[NSFileManager defaultManager] removeItemAtPath:kFMADaemonPidPath error:nil];
+    return (int)targets.count;
 }
 
 static int FMAStartDaemon(NSString *daemonPath) {
@@ -114,6 +398,32 @@ static int FMAStartDaemon(NSString *daemonPath) {
     if (![[NSFileManager defaultManager] fileExistsAtPath:daemonPath]) {
         FMAPrintJSON(@{@"ok": @NO, @"error": @"Daemon binary not found", @"path": daemonPath ?: @""});
         return 1;
+    }
+
+    FMATruncateDaemonLogIfNeeded();
+
+    // If matching roothide LaunchDaemon plist exists, prefer launching via launchctl
+    NSString *jbroot = FMAFindRoothideJBRoot();
+    if (jbroot) {
+        NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        NSArray *progArgs = [plist isKindOfClass:[NSDictionary class]] ? plist[@"ProgramArguments"] : nil;
+        NSString *plistBin = ([progArgs isKindOfClass:[NSArray class]] && progArgs.count > 0 && [progArgs[0] isKindOfClass:[NSString class]])
+            ? progArgs[0]
+            : nil;
+        if (plistBin && [plistBin isEqualToString:daemonPath]) {
+            NSString *launchctl = FMAFindLaunchctl(jbroot);
+            int rc = FMARunSyncTool(launchctl, @[@"load", plistPath], nil, nil);
+            if (rc != 0) {
+                FMARunSyncTool(launchctl, @[@"bootstrap", @"system", plistPath], nil, nil);
+            }
+            usleep(350000);
+            pid_t launchedPid = FMAFindRunningDaemonPid();
+            if (launchedPid > 1) {
+                FMAPrintJSON(@{@"ok": @YES, @"pid": @(launchedPid), @"viaLaunchd": @YES, @"error": @""});
+                return 0;
+            }
+        }
     }
 
     posix_spawnattr_t attr;
@@ -140,7 +450,16 @@ static int FMAStartDaemon(NSString *daemonPath) {
 
     chmod(kFMADaemonLogPath.UTF8String, 0666);
     usleep(350000); // wait 350ms to verify daemon did not exit immediately
-    BOOL alive = FMAIsProcessAlive(spawnedPid);
+
+    int childStatus = 0;
+    pid_t reaped = waitpid(spawnedPid, &childStatus, WNOHANG);
+    BOOL alive = NO;
+    if (reaped == spawnedPid) {
+        alive = NO;
+    } else {
+        alive = FMAIsProcessMatchingName(spawnedPid, kFMADaemonExecName);
+    }
+
     FMAPrintJSON(@{
         @"ok": @(alive),
         @"pid": @(spawnedPid),
@@ -150,44 +469,8 @@ static int FMAStartDaemon(NSString *daemonPath) {
 }
 
 static int FMAStopDaemon(void) {
-    NSMutableArray<NSNumber *> *targets = [NSMutableArray array];
-    pid_t pidFromFile = FMAReadDaemonPid();
-    if (FMAIsProcessAlive(pidFromFile)) {
-        [targets addObject:@(pidFromFile)];
-    }
-    FMAEnumerateMatchingProcesses(@"FindMyAlertDaemon", ^(pid_t p) {
-        if (![targets containsObject:@(p)]) {
-            [targets addObject:@(p)];
-        }
-    });
-
-    for (NSNumber *num in targets) {
-        pid_t p = (pid_t)[num intValue];
-        kill(p, SIGTERM);
-    }
-
-    // Wait up to 2s
-    for (int i = 0; i < 20; i++) {
-        BOOL anyAlive = NO;
-        for (NSNumber *num in targets) {
-            if (FMAIsProcessAlive((pid_t)[num intValue])) {
-                anyAlive = YES;
-                break;
-            }
-        }
-        if (!anyAlive) break;
-        usleep(100000);
-    }
-
-    for (NSNumber *num in targets) {
-        pid_t p = (pid_t)[num intValue];
-        if (FMAIsProcessAlive(p)) {
-            kill(p, SIGKILL);
-        }
-    }
-
-    [[NSFileManager defaultManager] removeItemAtPath:kFMADaemonPidPath error:nil];
-    FMAPrintJSON(@{@"ok": @YES, @"stoppedCount": @(targets.count)});
+    int count = FMAStopDaemonInternal(YES);
+    FMAPrintJSON(@{@"ok": @YES, @"stoppedCount": @(count)});
     return 0;
 }
 
@@ -210,86 +493,26 @@ static int FMAStatus(void) {
     return 0;
 }
 
-static int FMARunSyncTool(NSString *execPath, NSArray<NSString *> *args, NSString **stdOut, NSString **stdErr) {
-    NSMutableArray<NSString *> *argvM = [NSMutableArray arrayWithObject:execPath];
-    [argvM addObjectsFromArray:args];
-    char **cArgs = malloc((argvM.count + 1) * sizeof(char *));
-    for (NSUInteger i = 0; i < argvM.count; i++) {
-        cArgs[i] = strdup(argvM[i].UTF8String);
-    }
-    cArgs[argvM.count] = NULL;
-
-    int outPipe[2], errPipe[2];
-    pipe(outPipe);
-    pipe(errPipe);
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&actions, outPipe[0]);
-    posix_spawn_file_actions_addclose(&actions, outPipe[1]);
-    posix_spawn_file_actions_adddup2(&actions, errPipe[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, errPipe[0]);
-    posix_spawn_file_actions_addclose(&actions, errPipe[1]);
-
-    pid_t pid = 0;
-    int err = posix_spawn(&pid, execPath.UTF8String, &actions, NULL, cArgs, environ);
-    posix_spawn_file_actions_destroy(&actions);
-    for (NSUInteger i = 0; i < argvM.count; i++) free(cArgs[i]);
-    free(cArgs);
-
-    close(outPipe[1]);
-    close(errPipe[1]);
-
-    if (err != 0) {
-        close(outPipe[0]);
-        close(errPipe[0]);
-        return err;
-    }
-
-    NSFileHandle *outHandle = [[NSFileHandle alloc] initWithFileDescriptor:outPipe[0] closeOnDealloc:YES];
-    NSFileHandle *errHandle = [[NSFileHandle alloc] initWithFileDescriptor:errPipe[0] closeOnDealloc:YES];
-    NSData *outData = [outHandle readDataToEndOfFile];
-    NSData *errData = [errHandle readDataToEndOfFile];
-
-    int status = 0;
-    waitpid(pid, &status, 0);
-
-    if (stdOut) *stdOut = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] ?: @"";
-    if (stdErr) *stdErr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-static NSString * _Nullable FMAFindRoothideJBRoot(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *containerBase = @"/var/containers/Bundle/Application";
-    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:containerBase error:nil];
-    for (NSString *item in items) {
-        if ([item hasPrefix:@".jbroot-"]) {
-            NSString *candidate = [containerBase stringByAppendingPathComponent:item];
-            BOOL isDir = NO;
-            if ([fm fileExistsAtPath:candidate isDirectory:&isDir] && isDir) {
-                return candidate;
-            }
-        }
-    }
-    return nil;
-}
-
-static NSString *FMALaunchDaemonPlistPath(NSString *jbroot) {
-    return [[jbroot stringByAppendingPathComponent:@"Library/LaunchDaemons"]
-            stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", kFMADaemonLabel]];
-}
-
 static int FMARoothideStatus(void) {
     NSString *jbroot = FMAFindRoothideJBRoot();
     if (!jbroot) {
-        FMAPrintJSON(@{@"detected": @NO, @"jbroot": @"", @"installed": @NO});
+        FMAPrintJSON(@{@"detected": @NO, @"jbroot": @"", @"installed": @NO, @"stale": @NO});
         return 0;
     }
     NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
     BOOL installed = [[NSFileManager defaultManager] fileExistsAtPath:plistPath];
-    FMAPrintJSON(@{@"detected": @YES, @"jbroot": jbroot, @"installed": @(installed)});
+    BOOL stale = NO;
+    if (installed) {
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        NSArray *progArgs = [plist isKindOfClass:[NSDictionary class]] ? plist[@"ProgramArguments"] : nil;
+        NSString *plistBin = ([progArgs isKindOfClass:[NSArray class]] && progArgs.count > 0 && [progArgs[0] isKindOfClass:[NSString class]])
+            ? progArgs[0]
+            : nil;
+        if (!plistBin || ![[NSFileManager defaultManager] fileExistsAtPath:plistBin]) {
+            stale = YES;
+        }
+    }
+    FMAPrintJSON(@{@"detected": @YES, @"jbroot": jbroot, @"installed": @(installed), @"stale": @(stale)});
     return 0;
 }
 
@@ -312,11 +535,12 @@ static int FMARoothideInstall(NSString *daemonPath) {
                                                     error:nil];
 
     NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
+    // KeepAlive only on non-zero/crash exit so Stop (SIGTERM -> exit 0) stays stopped
     NSDictionary *plist = @{
         @"Label": kFMADaemonLabel,
         @"ProgramArguments": @[daemonPath, @"--daemon"],
         @"RunAtLoad": @YES,
-        @"KeepAlive": @YES,
+        @"KeepAlive": @{@"SuccessfulExit": @NO},
         @"UserName": @"root",
         @"ProcessType": @"Background",
         @"StandardOutPath": kFMADaemonLogPath,
@@ -335,17 +559,10 @@ static int FMARoothideInstall(NSString *daemonPath) {
     chown(plistPath.UTF8String, 0, 0);
     chmod(plistPath.UTF8String, 0644);
 
-    // Stop manual instance first to let launchctl manage it cleanly
-    FMAStopDaemon();
+    // Stop manual instance cleanly (without emitting duplicate JSON) before loading via launchctl
+    FMAStopDaemonInternal(NO);
 
-    NSString *launchctl = [jbroot stringByAppendingPathComponent:@"usr/bin/launchctl"];
-    if (![[NSFileManager defaultManager] isExecutableFileAtPath:launchctl]) {
-        launchctl = [jbroot stringByAppendingPathComponent:@"bin/launchctl"];
-    }
-    if (![[NSFileManager defaultManager] isExecutableFileAtPath:launchctl]) {
-        launchctl = @"/bin/launchctl";
-    }
-
+    NSString *launchctl = FMAFindLaunchctl(jbroot);
     NSString *outStr = nil, *errStr = nil;
     FMARunSyncTool(launchctl, @[@"unload", @"-w", plistPath], nil, nil);
     int rc = FMARunSyncTool(launchctl, @[@"load", @"-w", plistPath], &outStr, &errStr);
@@ -371,18 +588,13 @@ static int FMARoothideUninstall(void) {
         return 1;
     }
     NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
-    NSString *launchctl = [jbroot stringByAppendingPathComponent:@"usr/bin/launchctl"];
-    if (![[NSFileManager defaultManager] isExecutableFileAtPath:launchctl]) {
-        launchctl = [jbroot stringByAppendingPathComponent:@"bin/launchctl"];
-    }
-    if (![[NSFileManager defaultManager] isExecutableFileAtPath:launchctl]) {
-        launchctl = @"/bin/launchctl";
-    }
+    NSString *launchctl = FMAFindLaunchctl(jbroot);
 
     FMARunSyncTool(launchctl, @[@"unload", @"-w", plistPath], nil, nil);
     FMARunSyncTool(launchctl, @[@"bootout", @"system", plistPath], nil, nil);
     [[NSFileManager defaultManager] removeItemAtPath:plistPath error:nil];
-    FMAStopDaemon();
+    int count = FMAStopDaemonInternal(NO);
+    FMAPrintJSON(@{@"ok": @YES, @"stoppedCount": @(count)});
     return 0;
 }
 

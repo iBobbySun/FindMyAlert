@@ -17,6 +17,7 @@ final class DaemonController: ObservableObject {
     private let workQueue = DispatchQueue(label: "com.findmyalert.app.controller", qos: .userInitiated)
     private var pollTimer: Timer?
     private var observerRegistered = false
+    private var cancellables = Set<AnyCancellable>()
 
     private var rootHelperPath: String {
         Bundle.main.url(forAuxiliaryExecutable: "FindMyAlertRootHelper")?.path
@@ -30,6 +31,14 @@ final class DaemonController: ObservableObject {
 
     private init() {
         self.config = AlertConfig.load()
+        $config
+            .dropFirst()
+            .removeDuplicates()
+            .debounce(for: .milliseconds(500), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.saveConfig()
+            }
+            .store(in: &cancellables)
         refreshAll()
         startPolling()
         registerDarwinObserver()
@@ -45,8 +54,7 @@ final class DaemonController: ObservableObject {
         let observerPtr = Unmanaged.passUnretained(self).toOpaque()
         fmaRegisterDarwinNotificationObserver(observerPtr, FMAPaths.darwinEventPosted) { _, observer, _, _, _ in
             let controller = Unmanaged<DaemonController>.fromOpaque(observer).takeUnretainedValue()
-            DispatchQueue.main.async {
-                controller.reloadLogsAndEvents()
+            controller.reloadLogsAndEvents {
                 if let latest = controller.events.first {
                     NotificationManager.shared.deliverFallbackIfNeeded(forLatestEvent: latest, config: controller.config)
                 }
@@ -70,13 +78,14 @@ final class DaemonController: ObservableObject {
         refreshRoothideStatus()
     }
 
-    func reloadLogsAndEvents() {
+    func reloadLogsAndEvents(completion: (() -> Void)? = nil) {
         workQueue.async {
             let loadedEvents = AlertEvent.loadAll()
             let loadedRaw = RawLogEntry.loadRecent()
             DispatchQueue.main.async {
                 self.events = loadedEvents
                 self.rawLogs = loadedRaw
+                completion?()
             }
         }
     }

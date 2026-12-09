@@ -55,9 +55,30 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
     @try {
         [fh seekToEndOfFile];
         [fh writeData:line];
+    } @catch (NSException *ex) {
+        // Best-effort log/event persistence; never crash daemon on write failure
     } @finally {
         [fh closeFile];
     }
+    FMAEnsureFileWorldWritable(path);
+}
+
+static void FMATrimJSONLinesFile(NSString *path, NSUInteger triggerCount, NSUInteger keepCount) {
+    NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!content) return;
+    NSArray<NSString *> *lines = [content componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableArray<NSString *> *nonEmpty = [NSMutableArray array];
+    for (NSString *line in lines) {
+        if (line.length > 0) {
+            [nonEmpty addObject:line];
+        }
+    }
+    if (nonEmpty.count <= triggerCount) return;
+
+    NSRange keepRange = NSMakeRange(nonEmpty.count - keepCount, keepCount);
+    NSArray<NSString *> *kept = [nonEmpty subarrayWithRange:keepRange];
+    NSString *outStr = [[kept componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+    [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     FMAEnsureFileWorldWritable(path);
 }
 
@@ -70,16 +91,46 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
     CFNotificationCenterPostNotification(center, (__bridge CFStringRef)name, NULL, NULL, true);
 }
 
+typedef CFTypeRef (*FMACFUserNotificationCreateFn)(
+    CFAllocatorRef allocator,
+    CFTimeInterval timeout,
+    CFOptionFlags flags,
+    SInt32 *error,
+    CFDictionaryRef dictionary);
+
 + (void)showSystemAlertFallbackTitle:(NSString *)title body:(NSString *)body {
+    static FMACFUserNotificationCreateFn createFn = NULL;
     static FMACFUserNotificationDisplayAlertFn alertFn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        createFn = (FMACFUserNotificationCreateFn)dlsym(RTLD_DEFAULT, "CFUserNotificationCreate");
         alertFn = (FMACFUserNotificationDisplayAlertFn)dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayAlert");
     });
-    if (!alertFn) return;
 
-    NSString *header = title.length > 0 ? title : @"查岗提醒";
-    NSString *message = body.length > 0 ? body : @"检测到定位请求";
+    NSString *header = title ?: @"";
+    NSString *message = body ?: @"";
+    if (header.length == 0 && message.length == 0) {
+        message = @"新消息";
+    }
+
+    if (createFn) {
+        NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+        if (header.length > 0) {
+            dict[@"AlertHeader"] = header;
+        }
+        if (message.length > 0) {
+            dict[@"AlertMessage"] = message;
+        }
+        dict[@"DefaultButtonTitle"] = @"知道了";
+        SInt32 err = 0;
+        CFTypeRef notif = createFn(kCFAllocatorDefault, 30.0, 0, &err, (__bridge CFDictionaryRef)dict);
+        if (notif) {
+            CFRelease(notif);
+            return;
+        }
+    }
+
+    if (!alertFn) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         CFOptionFlags flags = 0;
         alertFn(30.0,
@@ -87,8 +138,8 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
                 NULL,
                 NULL,
                 NULL,
-                (__bridge CFStringRef)header,
-                (__bridge CFStringRef)message,
+                header.length > 0 ? (__bridge CFStringRef)header : NULL,
+                message.length > 0 ? (__bridge CFStringRef)message : NULL,
                 CFSTR("知道了"),
                 NULL,
                 NULL,
@@ -114,11 +165,17 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
 
         if (center) {
             UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-            content.title = title.length > 0 ? title : @"查岗提醒";
-            if (subtitle.length > 0) {
-                content.subtitle = subtitle;
+            NSString *finalTitle = title ?: @"";
+            NSString *finalSubtitle = subtitle ?: @"";
+            NSString *finalBody = body ?: @"";
+            if (finalTitle.length == 0 && finalSubtitle.length == 0 && finalBody.length == 0) {
+                finalBody = @"新消息";
             }
-            content.body = body.length > 0 ? body : @"检测到查找位置请求";
+            content.title = finalTitle;
+            if (finalSubtitle.length > 0) {
+                content.subtitle = finalSubtitle;
+            }
+            content.body = finalBody;
             if (config.soundEnabled) {
                 content.sound = [UNNotificationSound defaultSound];
             }
@@ -212,22 +269,26 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
 }
 
 + (void)trimRawLogsIfNeeded {
-    NSString *content = [NSString stringWithContentsOfFile:kFMARawLogsPath encoding:NSUTF8StringEncoding error:nil];
-    if (!content) return;
-    NSArray<NSString *> *lines = [content componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSMutableArray<NSString *> *nonEmpty = [NSMutableArray array];
-    for (NSString *line in lines) {
-        if (line.length > 0) {
-            [nonEmpty addObject:line];
-        }
-    }
-    if (nonEmpty.count <= 220) return;
+    FMATrimJSONLinesFile(kFMARawLogsPath, 220, 200);
+}
 
-    NSRange keepRange = NSMakeRange(nonEmpty.count - 200, 200);
-    NSArray<NSString *> *kept = [nonEmpty subarrayWithRange:keepRange];
-    NSString *outStr = [[kept componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
-    [outStr writeToFile:kFMARawLogsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    FMAEnsureFileWorldWritable(kFMARawLogsPath);
++ (void)trimEventsIfNeeded {
+    FMATrimJSONLinesFile(kFMAEventsPath, 550, 500);
+}
+
++ (void)trimDaemonLogIfNeeded {
+    NSString *logPath = [kFMAStateDir stringByAppendingPathComponent:@"daemon.log"];
+    struct stat st;
+    if (stat(logPath.UTF8String, &st) != 0) return;
+    static const off_t kMaxBytes = 512 * 1024;
+    static const NSUInteger kKeepBytes = 64 * 1024;
+    if (st.st_size <= kMaxBytes) return;
+
+    NSData *data = [NSData dataWithContentsOfFile:logPath];
+    if (!data || data.length <= (NSUInteger)kMaxBytes) return;
+    NSData *tail = [data subdataWithRange:NSMakeRange(data.length - kKeepBytes, kKeepBytes)];
+    [tail writeToFile:logPath atomically:YES];
+    FMAEnsureFileWorldWritable(logPath);
 }
 
 @end

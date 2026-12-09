@@ -194,6 +194,54 @@ static void testCustomNotificationRendering(void) {
                               outBody:&body];
     assertTrue([title isEqualToString:@"好友[fmfd]"], "Per-type friends title substitutes {process}");
     assertTrue([body hasPrefix:@"查找朋友 @ "] && ![body containsString:@"{time}"], "Per-type friends body substitutes {time}");
+
+    // 3. Empty custom title stays empty (not forced to 查岗提醒)
+    cfg.useSeparateTemplates = NO;
+    cfg.notificationTitle = @"";
+    cfg.notificationSubtitle = @"";
+    cfg.notificationBody = @"您有新的物流通知";
+    [engine renderNotificationForType:kFMATrackTypeFriends
+                              process:@"fmfd"
+                               detail:@"refreshLocation"
+                            timestamp:t0
+                             outTitle:&title
+                          outSubtitle:&subtitle
+                              outBody:&body];
+    assertTrue([title isEqualToString:@""], "Empty custom title remains empty");
+}
+
+static void testBugFixesRegression(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700004000];
+    FMAConfig *defCfg = [FMAConfig defaultConfig];
+    assertTrue(defCfg.includeDebugLogs == NO, "Default includeDebugLogs is NO");
+
+    // apsd enabled topics setup line must NOT trigger even in sensitive mode
+    FMAConfig *sensCfg = [FMAConfig defaultConfig];
+    sensCfg.sensitivity = FMASensitivitySensitive;
+    FMADetectionEngine *sensEngine = [[FMADetectionEngine alloc] initWithConfig:sensCfg];
+    FMADetectionResult *apsdSetup = [sensEngine processLogEventWithProcess:@"apsd"
+                                                                 subsystem:@"com.apple.apsd"
+                                                                  category:@"connection"
+                                                                   message:@"Setting enabled topics: (com.apple.icloud.fmip, com.apple.icloud.fmf)"
+                                                                 timestamp:t0];
+    assertTrue(apsdSetup == nil || !apsdSetup.triggered, "apsd enabled topics setup does not false-trigger in sensitive mode");
+
+    // SpringBoard deactivate/inactive must NOT suppress subsequent fmfd alert
+    FMAConfig *balCfg = [FMAConfig defaultConfig];
+    balCfg.sensitivity = FMASensitivityBalanced;
+    balCfg.ignoreSelfFindMy = YES;
+    FMADetectionEngine *balEngine = [[FMADetectionEngine alloc] initWithConfig:balCfg];
+    [balEngine processLogEventWithProcess:@"SpringBoard"
+                                subsystem:@"com.apple.SpringBoard"
+                                 category:@"app"
+                                  message:@"Deactivating application com.apple.findmy (inactive)"
+                                timestamp:t0];
+    FMADetectionResult *alert = [balEngine processLogEventWithProcess:@"fmfd"
+                                                            subsystem:@"com.apple.icloud.fmfd"
+                                                             category:@"locate"
+                                                              message:@"publishLocation requested"
+                                                            timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(alert != nil && alert.triggered, "Inactive/deactivate SpringBoard event does not suppress fmfd alert");
 }
 
 int main(int argc, const char * argv[]) {
@@ -202,6 +250,7 @@ int main(int argc, const char * argv[]) {
         testNoiseFiltering();
         testSelfOpenSuppressionAndCooldown();
         testCustomNotificationRendering();
+        testBugFixesRegression();
         printf("ALL DETECTION ENGINE TESTS PASSED\n");
     }
     return 0;

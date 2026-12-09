@@ -16,10 +16,11 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         refreshAuthorizationStatus()
     }
 
-    func refreshAuthorizationStatus() {
+    func refreshAuthorizationStatus(completion: ((UNAuthorizationStatus) -> Void)? = nil) {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             DispatchQueue.main.async {
                 self.authorizationStatus = settings.authorizationStatus
+                completion?(settings.authorizationStatus)
             }
         }
     }
@@ -65,6 +66,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     func deliverFallbackIfNeeded(forLatestEvent event: AlertEvent, config: AlertConfig) {
         guard !event.deliverySuccess, event.id != lastFallbackEventId else { return }
+        if let date = event.parsedDate, abs(date.timeIntervalSinceNow) > 60 {
+            return
+        }
         lastFallbackEventId = event.id
         sendLocalNotification(
             title: event.deliveredTitle,
@@ -82,11 +86,15 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                                        timeSensitive: Bool,
                                        completion: ((Error?) -> Void)? = nil) {
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? "查岗提醒" : title
+        var finalBody = body
+        if title.isEmpty && subtitle.isEmpty && finalBody.isEmpty {
+            finalBody = "新消息"
+        }
+        content.title = title
         if !subtitle.isEmpty {
             content.subtitle = subtitle
         }
-        content.body = body.isEmpty ? "检测到查找位置请求" : body
+        content.body = finalBody
         if soundEnabled {
             content.sound = .default
         }

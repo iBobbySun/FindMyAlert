@@ -36,7 +36,7 @@ struct LiveLogView: View {
                     }
 
                     Toggle("本机打开「查找」App 时自动忽略 (12s)", isOn: $controller.config.ignoreSelfFindMy)
-                    Toggle("包含 Debug 级系统日志（推荐开启）", isOn: $controller.config.includeDebugLogs)
+                    Toggle("包含 Debug 级系统日志（排障时开启，较耗电）", isOn: $controller.config.includeDebugLogs)
                 }
 
                 Section(
@@ -132,8 +132,5 @@ struct LiveLogView: View {
             }
         }
         .navigationViewStyle(.stack)
-        .onChange(of: controller.config) { _ in
-            controller.saveConfig()
-        }
     }
 }

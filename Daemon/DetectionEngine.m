@@ -66,7 +66,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     cfg.sensitivity = FMASensitivityBalanced;
     cfg.cooldownSeconds = 30.0;
     cfg.ignoreSelfFindMy = YES;
-    cfg.includeDebugLogs = YES;
+    cfg.includeDebugLogs = NO;
     cfg.extraKeywords = @[];
     return cfg;
 }
@@ -230,9 +230,12 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         self.lastSelfFindMyOpenTime = now;
         return nil;
     }
+    BOOL hasNegativeLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"inactive", @"deactivate", @"background", @"suspend", @"terminate", @"didenterbackground"]];
+    BOOL hasPositiveLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"foreground", @"launching", @"launch", @"activating", @"activate", @"willenterforeground", @"becameactive"]];
     if (([procLower isEqualToString:@"springboard"] || [procLower isEqualToString:@"runningboardd"]) &&
         [combinedLower containsString:@"com.apple.findmy"] &&
-        [FMADetectionEngine string:combinedLower containsAny:@[@"foreground", @"active", @"launch", @"activate", @"willenterforeground"]]) {
+        !hasNegativeLifecycle &&
+        hasPositiveLifecycle) {
         self.lastSelfFindMyOpenTime = now;
         return nil;
     }
@@ -298,8 +301,18 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     NSString *eventTrackType = kFMATrackTypeGeneric;
     NSString *summary = @"";
 
-    // Signal A: APNs wakeup push in apsd
-    if (isApsd && [FMADetectionEngine string:combinedLower containsAny:@[@"com.apple.icloud.fmip", @"fmip", @"com.apple.icloud.fmf", @"fmf", @"findmy", @"fmd"]]) {
+    // Signal A: APNs incoming wakeup push in apsd (exclude topic/filter setup noise)
+    BOOL hasApsdTopic = isApsd && [FMADetectionEngine string:combinedLower containsAny:@[@"com.apple.icloud.fmip", @"fmip", @"com.apple.icloud.fmf", @"fmf", @"findmy", @"fmd"]];
+    BOOL isApsdRoutineConfig = isApsd && [FMADetectionEngine string:combinedLower containsAny:@[
+        @"enabled topics", @"enabledtopics", @"ignored topics", @"ignoredtopics",
+        @"opportunistic", @"topic filter", @"topicfilter", @"setenabledtopics",
+        @"update topics", @"keepalive"
+    ]];
+    BOOL isApsdIncoming = isApsd && (hasExtraKeyword || [FMADetectionEngine string:combinedLower containsAny:@[
+        @"received", @"incoming", @"didreceivemessage", @"delivering", @"deliver",
+        @"push", @"message for topic", @"messagefortopic", @"waking", @"wake"
+    ]]);
+    if (hasApsdTopic && !isApsdRoutineConfig && isApsdIncoming) {
         hitSignalA = YES;
         eventTrackType = [self inferPushTrackTypeFromMessage:msgLower subsystem:subLower];
         self.lastPushTime = now;
@@ -511,7 +524,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
                       outSubtitle:(NSString * _Nonnull * _Nonnull)outSubtitle
                           outBody:(NSString * _Nonnull * _Nonnull)outBody {
     NSDate *ts = timestamp ?: [NSDate date];
-    NSString *titleTpl = self.config.notificationTitle ?: @"查岗提醒";
+    NSString *titleTpl = self.config.notificationTitle ?: @"";
     NSString *subtitleTpl = self.config.notificationSubtitle ?: @"";
     NSString *bodyTpl = self.config.notificationBody ?: @"";
 
