@@ -51,7 +51,7 @@ static void testStrictBalancedSensitiveFindMyDevice(void) {
     FMADetectionResult *b1 = [balEngine processLogEventWithProcess:@"fmfd"
                                                            subsystem:@"com.apple.icloud.fmfd"
                                                             category:@"server"
-                                                             message:@"didReceiveMessageForTopic refreshLocation request"
+                                                             message:@"publishLocation requested"
                                                            timestamp:t0];
     assertTrue(b1 != nil && b1.triggered, "Balanced mode triggers on strong fmfd keyword");
     assertTrue([b1.trackType isEqualToString:kFMATrackTypeFriends], "Balanced mode classifies findMyFriends");
@@ -183,7 +183,7 @@ static void testCustomNotificationRendering(void) {
                           outSubtitle:&subtitle
                               outBody:&body];
     assertTrue([title isEqualToString:@"设备[findmydeviced]"], "Per-type device title substitutes {process}");
-    assertTrue([body isEqualToString:@"查找我的 iPhone - locateCommand"], "Per-type device body substitutes {type} and {detail}");
+    assertTrue([body isEqualToString:@"查找设备 - locateCommand"], "Per-type device body substitutes {type} and {detail}");
 
     [engine renderNotificationForType:kFMATrackTypeFriends
                               process:@"fmfd"
@@ -193,7 +193,7 @@ static void testCustomNotificationRendering(void) {
                           outSubtitle:&subtitle
                               outBody:&body];
     assertTrue([title isEqualToString:@"好友[fmfd]"], "Per-type friends title substitutes {process}");
-    assertTrue([body hasPrefix:@"查找朋友 @ "] && ![body containsString:@"{time}"], "Per-type friends body substitutes {time}");
+    assertTrue([body hasPrefix:@"查找联系人 @ "] && ![body containsString:@"{time}"], "Per-type friends body substitutes {time}");
 
     // 3. Empty custom title stays empty (not forced to 查岗提醒)
     cfg.useSeparateTemplates = NO;
@@ -277,10 +277,10 @@ static void testCalibratedDaemonKeywords(void) {
     FMADetectionResult *device = [deviceEngine processLogEventWithProcess:@"findmydeviced"
                                                                 subsystem:@"com.apple.icloud.findmydeviced"
                                                                  category:@"framework"
-                                                                  message:@"Framework: startLocationMonitoringWith <token> forcePublish 1"
+                                                                  message:@"FMDCommandHandlerLocate locateCommand <token>"
                                                                 timestamp:t0];
-    assertTrue(device != nil && device.triggered, "Balanced: startLocationMonitoring is a strong device signal");
-    assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice], "startLocationMonitoring classifies findMyDevice");
+    assertTrue(device != nil && device.triggered, "Balanced: locateCommand is a strong device signal");
+    assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice], "locateCommand classifies findMyDevice");
 
     FMADetectionEngine *friendsEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
     FMADetectionResult *friends = [friendsEngine processLogEventWithProcess:@"fmfd"
@@ -292,6 +292,431 @@ static void testCalibratedDaemonKeywords(void) {
     assertTrue([friends.trackType isEqualToString:kFMATrackTypeFriends], "offerLocation classifies findMyFriends");
 }
 
+static void testFindMyAppBackgroundLogDoesNotSuppress(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700007000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+
+    // Routine Find My app background log must not count as the user opening Find My.
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine processLogEventWithProcess:@"FindMy"
+                             subsystem:@"com.apple.icloud.SPOwner"
+                              category:@"secureLocations"
+                               message:@"SPSecureLocationsManager interruptionHandler <private>"
+                             timestamp:t0];
+    FMADetectionResult *alert = [engine processLogEventWithProcess:@"fmfd"
+                                                         subsystem:@"com.apple.icloud.fmfd"
+                                                          category:@"locate"
+                                                           message:@"publishLocation requested"
+                                                         timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(alert != nil && alert.triggered, "Background FindMy log does not suppress a remote lookup alert");
+
+    // An explicit foreground activation still suppresses the self-open window.
+    FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine2 processLogEventWithProcess:@"FindMy"
+                              subsystem:@"com.apple.UIKit"
+                               category:@"AppLifecycle"
+                                message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                              timestamp:t0];
+    FMADetectionResult *suppressed = [engine2 processLogEventWithProcess:@"fmfd"
+                                                               subsystem:@"com.apple.icloud.fmfd"
+                                                                category:@"locate"
+                                                                 message:@"publishLocation requested"
+                                                               timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(suppressed != nil && !suppressed.triggered, "Foreground FindMy activation still suppresses self-open window");
+}
+
+static void testCrossTypePushDoesNotCorrelate(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700009000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+
+    // A findmydeviced push must not validate an fmfd local refresh.
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:t0];
+    FMADetectionResult *localRefresh = [engine processLogEventWithProcess:@"fmfd"
+                                                               subsystem:@"com.apple.icloud.fmfd"
+                                                                category:@"_"
+                                                                 message:@"FMFRefreshCommand created [0x102d59ca0]"
+                                                               timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(localRefresh != nil && !localRefresh.triggered, "Device push does not correlate with a friends refresh");
+
+    // An fmfd push followed by an fmfd refresh is a real remote contact lookup.
+    FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine2 processLogEventWithProcess:@"fmfd"
+                              subsystem:@"com.apple.icloud.fmfd"
+                               category:@"_"
+                                message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                              timestamp:t0];
+    FMADetectionResult *remote = [engine2 processLogEventWithProcess:@"fmfd"
+                                                           subsystem:@"com.apple.icloud.fmfd"
+                                                            category:@"_"
+                                                             message:@"FMFRefreshCommand created [0x102f583f0]"
+                                                           timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(remote != nil && remote.triggered, "Friends push correlates with a friends refresh");
+    assertTrue([remote.trackType isEqualToString:kFMATrackTypeFriends], "Cross-type correlation keeps friends classification");
+}
+
+static void testLocalFindMyClientRefreshDoesNotTrigger(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700010000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"fmfd"
+                             subsystem:@"com.apple.icloud.fmfd"
+                              category:@"_"
+                               message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                             timestamp:t0];
+    [engine processLogEventWithProcess:@"fmfd"
+                             subsystem:@"com.apple.icloud.fmfd"
+                              category:@"_"
+                               message:@"Added client session: <private>"
+                             timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    FMADetectionResult *refresh = [engine processLogEventWithProcess:@"fmfd"
+                                                           subsystem:@"com.apple.icloud.fmfd"
+                                                            category:@"_"
+                                                             message:@"FMFRefreshCommand created [0x102d59ca0]"
+                                                           timestamp:[t0 dateByAddingTimeInterval:3.01]];
+    assertTrue(refresh != nil && !refresh.triggered, "Local FindMy client refresh is ignored even after an fmfd push");
+}
+
+static void testSecureLocationsContactClassification(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700011000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *push = [engine processLogEventWithProcess:@"findmydeviced"
+                                                        subsystem:@"com.apple.icloud.findmydeviced"
+                                                         category:@"secureLocations"
+                                                          message:@"Received Location Command Push <private>"
+                                                        timestamp:t0];
+    assertTrue(push != nil && !push.triggered, "Secure Locations command push alone waits for monitoring activity");
+
+    FMADetectionResult *start = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"secureLocations"
+                                                           message:@"DAEMON API - startLocationMonitoringWithContext <private>"
+                                                         timestamp:[t0 dateByAddingTimeInterval:0.5]];
+    assertTrue(start != nil && start.triggered, "Secure Locations monitoring triggers an alert");
+    assertTrue([start.trackType isEqualToString:kFMATrackTypeFriends], "Secure Locations monitoring classifies findMyFriends");
+    assertTrue([start.confidence isEqualToString:@"high"], "Secure Locations correlation is high confidence");
+
+    // A regular device locate command must still classify as findMyDevice.
+    FMADetectionEngine *deviceEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *device = [deviceEngine processLogEventWithProcess:@"findmydeviced"
+                                                               subsystem:@"com.apple.icloud.findmydeviced"
+                                                                category:@"_"
+                                                                 message:@"FMDCommandHandlerLocate locateCommand"
+                                                               timestamp:t0];
+    assertTrue(device != nil && device.triggered, "Device locate command still triggers");
+    assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice], "Device locate command classifies findMyDevice");
+}
+
+static void testPushDeliveryLogsAreEvidenceOnly(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700012000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    FMADetectionResult *callback = [engine processLogEventWithProcess:@"findmydeviced"
+                                                            subsystem:@"com.apple.apsd"
+                                                             category:@"connection"
+                                                              message:@"<private> calling <private> connection:didReceiveMessageForTopic:"
+                                                            timestamp:t0];
+    assertTrue(callback != nil && !callback.triggered, "APS delivery callback alone is evidence");
+
+    FMADetectionResult *trace = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.apsd"
+                                                          category:@"PUSHTRACE"
+                                                           message:@"APSXPCDeliverMessageEvent: Created APSIncomingMessage. UUID: (null)"
+                                                         timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(trace != nil && !trace.triggered, "APS PUSHTRACE log alone is evidence");
+
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.findmydeviced"
+                              category:@"secureLocations"
+                               message:@"Received Location Command Push <private>"
+                             timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    FMADetectionResult *start = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"secureLocations"
+                                                           message:@"DAEMON API - startLocationMonitoringWithContext <private>"
+                                                         timestamp:[t0 dateByAddingTimeInterval:2.1]];
+    assertTrue(start != nil && start.triggered, "Push evidence + Secure Locations start triggers");
+    assertTrue([start.trackType isEqualToString:kFMATrackTypeFriends], "Push evidence + Secure Locations start classifies findMyFriends");
+}
+
+static void testLocationManagerCallbackDoesNotTrigger(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700013000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:t0];
+    FMADetectionResult *callback = [engine processLogEventWithProcess:@"findmydeviced"
+                                                            subsystem:@"com.apple.locationd.Core"
+                                                             category:@"Client"
+                                                              message:@"{\"msg\":\"#CLLocationManager invoking #delegate\", \"selector\":\"locationManager:didUpdateLocations:\"}"
+                                                            timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(callback == nil, "findmydeviced location manager callback is ignored");
+}
+
+static void testSecureLocationsStartRequiresPush(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700014000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    FMADetectionResult *configRestart = [engine processLogEventWithProcess:@"findmydeviced"
+                                                                subsystem:@"com.apple.icloud.findmydeviced"
+                                                                 category:@"secureLocations"
+                                                                  message:@"DAEMON API - startLocationMonitoringWithContext <private>"
+                                                                timestamp:t0];
+    assertTrue(configRestart != nil && !configRestart.triggered, "Secure Locations config restart does not trigger without a command push");
+
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.findmydeviced"
+                              category:@"secureLocations"
+                               message:@"Received Location Command Push <private>"
+                             timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    FMADetectionResult *start = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"secureLocations"
+                                                           message:@"DAEMON API - startLocationMonitoringWithContext <private>"
+                                                         timestamp:[t0 dateByAddingTimeInterval:1.1]];
+    assertTrue(start != nil && start.triggered, "Secure Locations start triggers with a command push");
+    assertTrue([start.trackType isEqualToString:kFMATrackTypeFriends], "Secure Locations start with push classifies findMyFriends");
+}
+
+static void testInternalCoreLocationCallbacksAreIgnored(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700015000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivitySensitive;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    FMADetectionResult *aps = [engine processLogEventWithProcess:@"findmydeviced"
+                                                      subsystem:@""
+                                                       category:@""
+                                                        message:@"APS message received"
+                                                      timestamp:t0];
+    assertTrue(aps == nil, "findmydeviced APS activity log is ignored");
+
+    FMADetectionResult *cl = [engine processLogEventWithProcess:@"findmydeviced"
+                                                     subsystem:@""
+                                                      category:@""
+                                                       message:@"CL: CLLocationManager"
+                                                     timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(cl == nil, "findmydeviced CoreLocation activity log is ignored");
+
+    FMADetectionResult *handler = [engine processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.icloud.FMCore"
+                                                           category:@"APS"
+                                                            message:@"Checking for a handler for the APS message from 1 registered delegates"
+                                                          timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(handler == nil, "APS handler activity log is ignored");
+}
+
+static void testSecureLocationsStartSurvivesGenericPushOverwrite(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700016000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:t0];
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.findmydeviced"
+                              category:@"secureLocations"
+                               message:@"Received Location Command Push <private>"
+                             timestamp:[t0 dateByAddingTimeInterval:0.001]];
+    // A late generic APS callback may set lastPushType back to device; the dedicated
+    // Secure Locations command timestamp must still validate the following start.
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:[t0 dateByAddingTimeInterval:0.002]];
+    FMADetectionResult *start = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"secureLocations"
+                                                           message:@"DAEMON API - startLocationMonitoringWithContext <private>"
+                                                         timestamp:[t0 dateByAddingTimeInterval:0.003]];
+    assertTrue(start != nil && start.triggered, "Secure Locations start survives a later generic device push");
+    assertTrue([start.trackType isEqualToString:kFMATrackTypeFriends], "Secure Locations start stays findMyFriends after a generic push");
+}
+
+static void testLocationSupportConnectionIsIgnored(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700017000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:t0];
+    FMADetectionResult *connection = [engine processLogEventWithProcess:@"findmydeviced"
+                                                             subsystem:@"com.apple.LocationSupport"
+                                                              category:@"Connection"
+                                                               message:@"{\"msg\":\"CLConnection::sendMessage\", \"event\":\"activity\", \"name\":\"LocationManager/kCLConnectionMessageRegistration\"}"
+                                                             timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(connection == nil, "findmydeviced LocationSupport connection log is ignored");
+}
+
+static void testDeviceLocationsCategoryIsIgnored(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700018000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:t0];
+    FMADetectionResult *location = [engine processLogEventWithProcess:@"findmydeviced"
+                                                            subsystem:@"com.apple.icloud.findmydeviced"
+                                                             category:@"locations"
+                                                              message:@"<private> Received location with Position Type = (4), Accuracy = <private>, Latitude = <private>, Longitude = <private>, Timestamp = Wed Dec  9 21:49:41 2026"
+                                                            timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(location == nil, "findmydeviced locations category is ignored");
+}
+
+static void testDeviceExtensionsCategoryIsIgnored(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700019000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:t0];
+    FMADetectionResult *extension = [engine processLogEventWithProcess:@"findmydeviced"
+                                                             subsystem:@"com.apple.icloud.findmydeviced"
+                                                              category:@"extensions"
+                                                               message:@"readLostModeAccessoriesList total = 0 accessories = <private>"
+                                                             timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(extension == nil, "findmydeviced extensions category is ignored");
+}
+
+static void testDeviceLocateCommandAndInternalNoise(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700020000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+
+    // The real remote device locate command must be strong even without a nearby push.
+    FMADetectionEngine *commandEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *command = [commandEngine processLogEventWithProcess:@"findmydeviced"
+                                                                 subsystem:@"com.apple.icloud.findmydeviced"
+                                                                  category:@"_"
+                                                                   message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                                 timestamp:t0];
+    assertTrue(command != nil && command.triggered, "FMDCommandHandlerLocate is a strong device signal");
+    assertTrue([command.trackType isEqualToString:kFMATrackTypeDevice], "FMDCommandHandlerLocate classifies findMyDevice");
+
+    // Internal APS / CoreLocation activity must not trigger.
+    FMADetectionEngine *noiseEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [noiseEngine processLogEventWithProcess:@"findmydeviced"
+                                 subsystem:@"com.apple.icloud.FMCore"
+                                  category:@"APS"
+                                   message:@"Received APS message on topic <private>: <private>"
+                                 timestamp:t0];
+    FMADetectionResult *pushIntent = [noiseEngine processLogEventWithProcess:@"findmydeviced"
+                                                                  subsystem:@"com.apple.icloud.findmydeviced"
+                                                                   category:@"_"
+                                                                    message:@"Handling push without intent <private>"
+                                                                  timestamp:[t0 dateByAddingTimeInterval:0.1]];
+    assertTrue(pushIntent == nil, "Handling push without intent is ignored");
+
+    FMADetectionEngine *geoEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [geoEngine processLogEventWithProcess:@"findmydeviced"
+                                subsystem:@"com.apple.icloud.FMCore"
+                                 category:@"APS"
+                                  message:@"Received APS message on topic <private>: <private>"
+                                timestamp:t0];
+    FMADetectionResult *geo = [geoEngine processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.icloud.findmydeviced"
+                                                           category:@"_"
+                                                            message:@"CLLocation+FMGeoLocatable unhandled location type 13"
+                                                          timestamp:[t0 dateByAddingTimeInterval:0.1]];
+    assertTrue(geo == nil, "FMGeoLocatable internal log is ignored");
+}
+
+static void testDeviceModerateAndDefaultsLogsDoNotTrigger(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700021000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine processLogEventWithProcess:@"findmydeviced"
+                             subsystem:@"com.apple.icloud.FMCore"
+                              category:@"APS"
+                               message:@"Received APS message on topic <private>: <private>"
+                             timestamp:t0];
+    FMADetectionResult *moderate = [engine processLogEventWithProcess:@"findmydeviced"
+                                                            subsystem:@"com.apple.icloud.findmydeviced"
+                                                             category:@"_"
+                                                              message:@"Some internal location activity"
+                                                            timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(moderate == nil || !moderate.triggered, "Device moderate-only log does not trigger");
+
+    FMADetectionResult *defaults = [engine processLogEventWithProcess:@"findmydeviced"
+                                                            subsystem:@"com.apple.defaults"
+                                                             category:@"User Defaults"
+                                                              message:@"found no value for key lastCommandId in CFPrefsSearchListSource"
+                                                            timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(defaults == nil, "findmydeviced defaults log is ignored");
+}
+
+static void testLegacyConfigTextMigration(void) {
+    NSDictionary *legacy = @{
+        @"deviceTitle": @"查找设备定位提醒",
+        @"deviceBody": @"检测到「查找我的 iPhone」正在定位你的设备（{time}）",
+        @"friendsTitle": @"好友查岗提醒",
+        @"friendsBody": @"检测到「查找朋友」正在获取你的位置（{time}）"
+    };
+    FMAConfig *cfg = [FMAConfig configFromDictionary:legacy];
+    assertTrue([cfg.deviceTitle isEqualToString:@"设备定位提醒"], "Legacy device title migrates");
+    assertTrue([cfg.deviceBody containsString:@"「查找」App"], "Legacy device body migrates");
+    assertTrue([cfg.friendsTitle isEqualToString:@"联系人定位提醒"], "Legacy friends title migrates");
+    assertTrue([cfg.friendsBody containsString:@"「查找」App"], "Legacy friends body migrates");
+
+    NSDictionary *custom = @{@"deviceBody": @"我的自定义文案 {time}"};
+    FMAConfig *customCfg = [FMAConfig configFromDictionary:custom];
+    assertTrue([customCfg.deviceBody isEqualToString:@"我的自定义文案 {time}"], "Custom template is not migrated");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         testStrictBalancedSensitiveFindMyDevice();
@@ -301,6 +726,21 @@ int main(int argc, const char * argv[]) {
         testBugFixesRegression();
         testDaemonPushReceiptCorrelation();
         testCalibratedDaemonKeywords();
+        testFindMyAppBackgroundLogDoesNotSuppress();
+        testCrossTypePushDoesNotCorrelate();
+        testLocalFindMyClientRefreshDoesNotTrigger();
+        testSecureLocationsContactClassification();
+        testPushDeliveryLogsAreEvidenceOnly();
+        testLocationManagerCallbackDoesNotTrigger();
+        testSecureLocationsStartRequiresPush();
+        testInternalCoreLocationCallbacksAreIgnored();
+        testSecureLocationsStartSurvivesGenericPushOverwrite();
+        testLocationSupportConnectionIsIgnored();
+        testDeviceLocationsCategoryIsIgnored();
+        testDeviceExtensionsCategoryIsIgnored();
+        testDeviceLocateCommandAndInternalNoise();
+        testDeviceModerateAndDefaultsLogsDoNotTrigger();
+        testLegacyConfigTextMigration();
         printf("ALL DETECTION ENGINE TESTS PASSED\n");
     }
     return 0;

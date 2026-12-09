@@ -17,8 +17,8 @@ struct AlertEvent: Codable, Identifiable, Equatable {
 
     var trackDisplayName: String {
         switch trackType {
-        case "findMyDevice": return "查找我的 iPhone"
-        case "findMyFriends": return "查找朋友"
+        case "findMyDevice": return "查找设备"
+        case "findMyFriends": return "查找联系人"
         default: return "查找位置"
         }
     }

@@ -17,8 +17,8 @@ struct HistoryView: View {
             VStack(spacing: 0) {
                 Picker("筛选类型", selection: $selectedFilter) {
                     Text("全部").tag("all")
-                    Text("查找设备").tag("findMyDevice")
-                    Text("查找朋友").tag("findMyFriends")
+                    Text("设备").tag("findMyDevice")
+                    Text("联系人").tag("findMyFriends")
                     Text("其他").tag("findMyGeneric")
                 }
                 .pickerStyle(SegmentedPickerStyle())
@@ -34,7 +34,7 @@ struct HistoryView: View {
                         Text("暂无查岗记录")
                             .font(.headline)
                             .foregroundColor(.secondary)
-                        Text("当监控到远程「查找我的 iPhone」或「查找朋友」位置请求时，将记录在此处。")
+                        Text("当监控到「查找」App 的设备定位或联系人位置请求时，将记录在此处。")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)

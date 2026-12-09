@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
+#import <os/log.h>
 #import <signal.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -176,6 +177,7 @@ static NSString *FMAISODateNow(NSDate *date) {
 - (void)start {
     [self writePidFile];
     [self writeStatusSnapshot];
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "FindMyAlertDaemon started pid=%d", getpid());
 
     __weak typeof(self) weakSelf = self;
     self.logStream = [[FMALiveLogStream alloc] initWithIncludeDebugLogs:self.engine.config.includeDebugLogs
@@ -197,6 +199,15 @@ static NSString *FMAISODateNow(NSDate *date) {
                                                                              timestamp:timestamp];
             if (!result) return;
 
+            if (([process isEqualToString:@"findmydeviced"] || [process isEqualToString:@"fmfd"]) &&
+                ([message containsString:@"Received APS message"] ||
+                 [message containsString:@"Received Location Command Push"] ||
+                 [message containsString:@"startLocationMonitoring"])) {
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                 "FindMyAlert evidence process=%{public}@ category=%{public}@ message=%{public}@",
+                                 process, category ?: @"", message ?: @"");
+            }
+
             if (result.isRelevantRawLog) {
                 [FMANotifier appendRawLogProcess:process
                                        subsystem:subsystem
@@ -207,6 +218,9 @@ static NSString *FMAISODateNow(NSDate *date) {
 
             if (result.triggered) {
                 strongSelf.alertsTriggered += 1;
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                 "FindMyAlert alert type=%{public}@ process=%{public}@ subsystem=%{public}@ category=%{public}@ message=%{public}@",
+                                 result.trackType, result.process, subsystem ?: @"", category ?: @"", message ?: @"");
                 NSString *title = nil;
                 NSString *subtitle = nil;
                 NSString *body = nil;
