@@ -60,7 +60,8 @@ typedef NS_ENUM(NSInteger, FMASensitivity) {
 @property (nonatomic, copy) NSString *trackType;
 @property (nonatomic, copy) NSString *confidence;
 /// How this event was handled: triggered / suppressed-self-open / suppressed-cooldown /
-/// no-trigger / push-evidence / no-hit. Used by the calibration capture.
+/// suppressed-remote-dedupe / no-trigger / push-evidence / no-hit. Used by the calibration
+/// capture.
 @property (nonatomic, copy) NSString *verdict;
 @property (nonatomic, copy) NSString *process;
 @property (nonatomic, copy) NSString *summary;
@@ -73,10 +74,16 @@ typedef NS_ENUM(NSInteger, FMASensitivity) {
 
 @property (nonatomic, strong) FMAConfig *config;
 /// Why the last call returned nil (empty when it returned a result): noise / aps-noise /
-/// self-open-marker / unwatched-process / irrelevant / invalid-process. Used by the capture.
+/// self-open-marker / self-background-marker / unwatched-process / irrelevant / invalid-process.
+/// Used by the capture.
 @property (nonatomic, copy, readonly) NSString *lastDropReason;
 
 - (instancetype)initWithConfig:(FMAConfig *)config;
+
+/// Called by the daemon after a notification delivery attempt. A failed delivery rolls back the
+/// cooldown and remote-command dedupe recorded for this result, so the next retried command can
+/// notify instead of being blocked by a notification that never appeared.
+- (void)noteDeliveryResult:(BOOL)success forResult:(FMADetectionResult *)result;
 
 - (nullable FMADetectionResult *)processLogEventWithProcess:(NSString *)process
                                                   subsystem:(nullable NSString *)subsystem

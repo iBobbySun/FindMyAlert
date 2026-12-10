@@ -56,6 +56,41 @@ static void testUnwatchedProcesses(void) {
     assertTrue(!relevant(@"", @"fmip"), "empty process is dropped");
 }
 
+static void testWatchedProcesses(void) {
+    NSArray<NSString *> *watched = [FMALiveLogStream watchedProcessNames];
+    assertTrue([watched containsObject:@"fmfd"], "fmfd is subscribed");
+    assertTrue([watched containsObject:@"findmydeviced"], "findmydeviced is subscribed");
+    assertTrue([watched containsObject:@"findmylocateagent"], "findmylocateagent is subscribed");
+    assertTrue([watched containsObject:@"SpringBoard"], "SpringBoard is subscribed for self-open state");
+    assertTrue([watched containsObject:@"runningboardd"], "runningboardd is subscribed for self-open state");
+    assertTrue(![watched containsObject:@"apsd"], "apsd subscription is pruned");
+    assertTrue(![watched containsObject:@"locationd"], "locationd subscription is pruned");
+    assertTrue(![watched containsObject:@"FindMy"], "FindMy app subscription is pruned");
+}
+
+static void testStreamPredicate(void) {
+    NSPredicate *predicate = [FMALiveLogStream streamPredicateForProcessName:@"FindMyAlertDaemon"];
+    assertTrue([predicate evaluateWithObject:@{@"process": @"FindMyAlertDaemon"}],
+               "stream predicate admits the daemon's own probe");
+    assertTrue([predicate evaluateWithObject:@{@"process": @"fmfd"}], "stream predicate admits fmfd");
+    assertTrue([predicate evaluateWithObject:@{@"process": @"findmydeviced"}],
+               "stream predicate admits findmydeviced");
+    assertTrue([predicate evaluateWithObject:@{@"process": @"findmylocateagent"}],
+               "stream predicate admits findmylocateagent");
+    assertTrue([predicate evaluateWithObject:@{@"process": @"SpringBoard"}],
+               "stream predicate admits SpringBoard");
+    assertTrue([predicate evaluateWithObject:@{@"process": @"runningboardd"}],
+               "stream predicate admits runningboardd");
+    assertTrue(![predicate evaluateWithObject:@{@"process": @"apsd"}],
+               "stream predicate rejects apsd");
+    assertTrue(![predicate evaluateWithObject:@{@"process": @"locationd"}],
+               "stream predicate rejects locationd");
+    assertTrue(![predicate evaluateWithObject:@{@"process": @"FindMy"}],
+               "stream predicate rejects the FindMy app");
+    assertTrue(![predicate evaluateWithObject:@{@"process": @"sharingd"}],
+               "stream predicate rejects unrelated processes");
+}
+
 int main(void) {
     @autoreleasepool {
         testFindMyDaemonsAreAlwaysRelevant();
@@ -63,6 +98,8 @@ int main(void) {
         testLocationdMessageConditions();
         testSpringBoardMessageConditions();
         testUnwatchedProcesses();
+        testWatchedProcesses();
+        testStreamPredicate();
         printf("ALL LIVE LOG STREAM FILTER TESTS PASSED\n");
     }
     return 0;

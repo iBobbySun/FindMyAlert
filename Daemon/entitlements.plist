@@ -34,5 +34,7 @@
 	<true/>
 	<key>com.apple.private.jetsam.exception</key>
 	<true/>
+	<key>com.apple.springboard.CFUserNotification</key>
+	<true/>
 </dict>
 </plist>
