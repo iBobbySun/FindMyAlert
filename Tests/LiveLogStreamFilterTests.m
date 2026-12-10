@@ -18,25 +18,16 @@ static void testFindMyDaemonsAreAlwaysRelevant(void) {
     assertTrue(relevant(@"fmfd", @"FMFRefreshCommand created"), "fmfd line is always relevant");
     assertTrue(relevant(@"findmydeviced", @"some internal line"), "findmydeviced line is always relevant");
     assertTrue(relevant(@"findmylocateagent", @""), "findmylocateagent line is always relevant");
-    assertTrue(relevant(@"FindMy", @"FMAppDelegate applicationDidBecomeActive(_:)"), "FindMy line is always relevant");
+    assertTrue(!relevant(@"FindMy", @"FMAppDelegate applicationDidBecomeActive(_:)"),
+               "FindMy app is not subscribed");
 }
 
-static void testApsdMessageConditions(void) {
-    assertTrue(relevant(@"apsd", @"Received incoming push for topic com.apple.icloud.fmip"), "apsd fmip topic passes");
-    assertTrue(relevant(@"apsd", @"Incoming message topic com.apple.mobileme.fmf3"), "apsd fmf topic passes");
-    assertTrue(relevant(@"apsd", @"push for com.apple.icloud.fmd"), "apsd fmd topic passes (case insensitive)");
-    assertTrue(relevant(@"apsd", @"FindMy wake delivered"), "apsd findmy mention passes (case insensitive)");
-    assertTrue(relevant(@"apsd", @"Setting enabled topics: (com.apple.icloud.fmip, com.apple.icloud.fmf)"),
-               "apsd topic setup still reaches the engine, which filters it");
-    assertTrue(!relevant(@"apsd", @"keepalive connection established"), "unrelated apsd line is dropped");
+static void testPrunedProcessesAreDropped(void) {
+    assertTrue(!relevant(@"apsd", @"Received incoming push for topic com.apple.icloud.fmip"),
+               "apsd lines are dropped (pruned)");
     assertTrue(!relevant(@"apsd", @""), "empty apsd message is dropped");
-}
-
-static void testLocationdMessageConditions(void) {
-    assertTrue(relevant(@"locationd", @"client com.apple.icloud.findmydeviced started location updates"),
-               "locationd findmydeviced client passes");
-    assertTrue(relevant(@"locationd", @"connection from fmfd"), "locationd fmfd mention passes");
-    assertTrue(relevant(@"locationd", @"findmylocateagent requested"), "locationd findmylocateagent mention passes");
+    assertTrue(!relevant(@"locationd", @"client com.apple.icloud.findmydeviced started location updates"),
+               "locationd lines are dropped (pruned)");
     assertTrue(!relevant(@"locationd", @"Location changed"), "unrelated locationd line is dropped");
 }
 
@@ -62,7 +53,7 @@ static void testWatchedProcesses(void) {
     assertTrue([watched containsObject:@"findmydeviced"], "findmydeviced is subscribed");
     assertTrue([watched containsObject:@"findmylocateagent"], "findmylocateagent is subscribed");
     assertTrue([watched containsObject:@"SpringBoard"], "SpringBoard is subscribed for self-open state");
-    assertTrue([watched containsObject:@"runningboardd"], "runningboardd is subscribed for self-open state");
+    assertTrue(![watched containsObject:@"runningboardd"], "runningboardd subscription is pruned");
     assertTrue(![watched containsObject:@"apsd"], "apsd subscription is pruned");
     assertTrue(![watched containsObject:@"locationd"], "locationd subscription is pruned");
     assertTrue(![watched containsObject:@"FindMy"], "FindMy app subscription is pruned");
@@ -77,10 +68,16 @@ static void testStreamPredicate(void) {
                "stream predicate admits findmydeviced");
     assertTrue([predicate evaluateWithObject:@{@"process": @"findmylocateagent"}],
                "stream predicate admits findmylocateagent");
-    assertTrue([predicate evaluateWithObject:@{@"process": @"SpringBoard"}],
-               "stream predicate admits SpringBoard");
-    assertTrue([predicate evaluateWithObject:@{@"process": @"runningboardd"}],
-               "stream predicate admits runningboardd");
+    assertTrue([predicate evaluateWithObject:@{@"process": @"SpringBoard",
+                                               @"subsystem": @"com.apple.FrontBoard"}],
+               "stream predicate admits SpringBoard lifecycle lines");
+    assertTrue(![predicate evaluateWithObject:@{@"process": @"SpringBoard",
+                                                @"subsystem": @"com.apple.SpringBoard"}],
+               "stream predicate rejects non-lifecycle SpringBoard lines");
+    assertTrue(![predicate evaluateWithObject:@{@"process": @"SpringBoard"}],
+               "stream predicate rejects SpringBoard without a subsystem");
+    assertTrue(![predicate evaluateWithObject:@{@"process": @"runningboardd"}],
+               "stream predicate rejects runningboardd");
     assertTrue(![predicate evaluateWithObject:@{@"process": @"apsd"}],
                "stream predicate rejects apsd");
     assertTrue(![predicate evaluateWithObject:@{@"process": @"locationd"}],
@@ -94,8 +91,7 @@ static void testStreamPredicate(void) {
 int main(void) {
     @autoreleasepool {
         testFindMyDaemonsAreAlwaysRelevant();
-        testApsdMessageConditions();
-        testLocationdMessageConditions();
+        testPrunedProcessesAreDropped();
         testSpringBoardMessageConditions();
         testUnwatchedProcesses();
         testWatchedProcesses();

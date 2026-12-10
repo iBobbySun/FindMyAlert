@@ -41,14 +41,18 @@ typedef void (^FMARawLogEventCallback)(NSString *process,
 - (void)stop;
 - (void)restartWithIncludeDebugLogs:(BOOL)includeDebugLogs;
 
-/// Processes the live stream subscribes to. apsd, locationd and the Find My app are deliberately
-/// absent: real-device measurements showed apsd/locationd delivered thousands of lines with no
-/// relevant content, and the Find My app lifecycle is covered by SpringBoard / runningboardd.
+/// Processes the live stream subscribes to. apsd, locationd, the Find My app and runningboardd
+/// are deliberately absent: real-device measurements showed apsd/locationd delivered thousands
+/// of lines with no relevant content, the Find My app lifecycle is covered by SpringBoard, and
+/// runningboardd's Find My lines are assertion/socket bookkeeping. SpringBoard itself is further
+/// narrowed to its com.apple.FrontBoard subsystem (see +streamPredicateForProcessName:).
 /// Exposed for unit tests.
 + (NSArray<NSString *> *)watchedProcessNames;
 
 /// Builds the server-side stream predicate for the watched processes plus the daemon itself.
-/// Exposed for unit tests (evaluate against an NSDictionary with a "process" key).
+/// SpringBoard is restricted to the com.apple.FrontBoard subsystem server-side; every other
+/// watched process is process-only. Exposed for unit tests (evaluate against an NSDictionary
+/// with "process" and "subsystem" keys).
 + (NSPredicate *)streamPredicateForProcessName:(NSString *)selfName;
 
 /// Stream-level relevance filter: whether an event from `process` whose composed message is

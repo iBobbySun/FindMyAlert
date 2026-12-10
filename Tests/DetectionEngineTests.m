@@ -13,7 +13,7 @@ static void assertTrue(BOOL cond, const char *name) {
 static void testStrictBalancedSensitiveFindMyDevice(void) {
     NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700000000];
 
-    // Strict mode: requires apsd + findmydeviced/locationd
+    // Strict mode: an explicit device command without a preceding push is not enough.
     FMAConfig *strictCfg = [FMAConfig defaultConfig];
     strictCfg.sensitivity = FMASensitivityStrict;
     strictCfg.cooldownSeconds = 30;
@@ -24,27 +24,27 @@ static void testStrictBalancedSensitiveFindMyDevice(void) {
                                                               category:@"locate"
                                                                message:@"Handling locateCommand from push"
                                                              timestamp:t0];
-    assertTrue(r1 != nil && !r1.triggered, "Strict mode does not trigger on findmydeviced alone without apsd");
+    assertTrue(r1 != nil && !r1.triggered, "Strict mode does not trigger on findmydeviced alone without a push");
 
-    // Reset with apsd first, then findmydeviced
+    // Push receipt first, then the explicit device command.
     FMADetectionEngine *strictEngine2 = [[FMADetectionEngine alloc] initWithConfig:strictCfg];
-    FMADetectionResult *p1 = [strictEngine2 processLogEventWithProcess:@"apsd"
-                                                              subsystem:@"com.apple.apsd"
-                                                               category:@"push"
-                                                                message:@"Received incoming push for topic com.apple.icloud.fmip"
-                                                              timestamp:t0];
-    assertTrue(p1 != nil && !p1.triggered, "Strict mode apsd alone waits for daemon activity");
+    FMADetectionResult *p1 = [strictEngine2 processLogEventWithProcess:@"findmydeviced"
+                                                             subsystem:@"com.apple.icloud.FMCore"
+                                                              category:@"APS"
+                                                               message:@"Received APS message on topic <private>: <private>"
+                                                             timestamp:t0];
+    assertTrue(p1 != nil && !p1.triggered, "Strict mode push receipt alone waits for daemon activity");
 
     FMADetectionResult *p2 = [strictEngine2 processLogEventWithProcess:@"findmydeviced"
                                                               subsystem:@"com.apple.icloud.findmydeviced"
                                                                category:@"locate"
                                                                 message:@"locateCommand startLocating"
                                                               timestamp:[t0 dateByAddingTimeInterval:2.0]];
-    assertTrue(p2 != nil && p2.triggered, "Strict mode triggers on apsd + findmydeviced within 15s");
+    assertTrue(p2 != nil && p2.triggered, "Strict mode triggers on push + device command within 15s");
     assertTrue([p2.trackType isEqualToString:kFMATrackTypeDevice], "Strict mode classifies findMyDevice");
     assertTrue([p2.confidence isEqualToString:@"high"], "Strict mode confidence is high");
 
-    // Balanced mode: strong keyword triggers immediately even if apsd wasn't captured
+    // Balanced mode: strong keyword triggers immediately even without a captured push.
     FMAConfig *balCfg = [FMAConfig defaultConfig];
     balCfg.sensitivity = FMASensitivityBalanced;
     FMADetectionEngine *balEngine = [[FMADetectionEngine alloc] initWithConfig:balCfg];
@@ -56,16 +56,17 @@ static void testStrictBalancedSensitiveFindMyDevice(void) {
     assertTrue(b1 != nil && b1.triggered, "Balanced mode triggers on strong fmfd keyword");
     assertTrue([b1.trackType isEqualToString:kFMATrackTypeFriends], "Balanced mode classifies findMyFriends");
 
-    // Sensitive mode: triggers on moderate apsd push alone
+    // Sensitive mode: ordinary locate activity is enough, at low confidence (push receipts alone
+    // are evidence, not alerts).
     FMAConfig *sensCfg = [FMAConfig defaultConfig];
     sensCfg.sensitivity = FMASensitivitySensitive;
     FMADetectionEngine *sensEngine = [[FMADetectionEngine alloc] initWithConfig:sensCfg];
-    FMADetectionResult *s1 = [sensEngine processLogEventWithProcess:@"apsd"
-                                                            subsystem:@"com.apple.apsd"
-                                                             category:@"push"
-                                                              message:@"Incoming message topic com.apple.icloud.fmf"
-                                                            timestamp:t0];
-    assertTrue(s1 != nil && s1.triggered, "Sensitive mode triggers on apsd Find My push alone");
+    FMADetectionResult *s1 = [sensEngine processLogEventWithProcess:@"fmfd"
+                                                           subsystem:@"com.apple.icloud.fmfd"
+                                                            category:@"locate"
+                                                             message:@"Location updates received."
+                                                           timestamp:t0];
+    assertTrue(s1 != nil && s1.triggered, "Sensitive mode triggers on ordinary locate activity");
     assertTrue([s1.trackType isEqualToString:kFMATrackTypeFriends], "Sensitive mode classifies findMyFriends");
 }
 
@@ -75,12 +76,12 @@ static void testNoiseFiltering(void) {
     cfg.sensitivity = FMASensitivitySensitive;
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
 
-    FMADetectionResult *n1 = [engine processLogEventWithProcess:@"findmybeaconingd"
-                                                      subsystem:@"com.apple.findmy"
+    FMADetectionResult *n1 = [engine processLogEventWithProcess:@"findmydeviced"
+                                                      subsystem:@"com.apple.icloud.findmydeviced"
                                                        category:@"beacon"
                                                         message:@"Rotating spbeacon keyroll advertisement"
                                                       timestamp:t0];
-    assertTrue(n1 == nil, "Noise filter drops findmybeaconingd keyroll");
+    assertTrue(n1 == nil, "Noise filter drops keyroll advertisement lines");
 
     FMADetectionResult *n2 = [engine processLogEventWithProcess:@"findmydeviced"
                                                       subsystem:@"com.apple.icloud.findmydeviced"
@@ -88,6 +89,31 @@ static void testNoiseFiltering(void) {
                                                         message:@"Sending periodic heartbeat and battery check"
                                                       timestamp:[t0 dateByAddingTimeInterval:1.0]];
     assertTrue(n2 == nil, "Noise filter drops heartbeat & battery routine logs");
+
+    // Networking/biometry/XPC bookkeeping never carried a locate signal in real-device captures.
+    FMADetectionResult *n3 = [engine processLogEventWithProcess:@"findmydeviced"
+                                                      subsystem:@"com.apple.network"
+                                                       category:@"connection"
+                                                        message:@"nw_channel_create_block_invoke Channel destroyed with key"
+                                                      timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(n3 == nil, "System bookkeeping subsystems are noise");
+
+    // ...but an explicit strong keyword still wins over the bookkeeping subsystem filter.
+    FMADetectionResult *n4 = [engine processLogEventWithProcess:@"findmydeviced"
+                                                      subsystem:@"com.apple.network"
+                                                       category:@"connection"
+                                                        message:@"locateCommand received from network callback"
+                                                      timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(n4 != nil && n4.triggered, "Strong keywords pass a bookkeeping subsystem");
+
+    // Unsubscribed processes are ignored entirely (apsd is no longer part of the pipeline).
+    FMADetectionResult *n5 = [engine processLogEventWithProcess:@"apsd"
+                                                      subsystem:@"com.apple.apsd"
+                                                       category:@"push"
+                                                        message:@"Received incoming push for topic com.apple.icloud.fmip"
+                                                      timestamp:[t0 dateByAddingTimeInterval:4.0]];
+    assertTrue(n5 == nil && [engine.lastDropReason isEqualToString:@"unwatched-process"],
+               "Unsubscribed processes are ignored");
 }
 
 static void testSelfOpenSuppressionAndCooldown(void) {
@@ -114,10 +140,11 @@ static void testSelfOpenSuppressionAndCooldown(void) {
     assertTrue(suppressed != nil && !suppressed.triggered, "Self-open FindMy suppresses alert while foreground");
 
     // The app goes to the background; after the short grace the local refresh is not protected.
-    [engine processLogEventWithProcess:@"FindMy"
-                             subsystem:@"com.apple.UIKit"
-                              category:@"AppLifecycle"
-                               message:@"FMAppDelegate applicationDidEnterBackground(_:)"
+    // Real-device captures show this transition as "visibility: Unknown" (not "Background").
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"Process"
+                               message:@"[application<com.apple.findmy>:7727] Setting process visibility to: Unknown"
                              timestamp:[t0 dateByAddingTimeInterval:6.0]];
 
     FMADetectionResult *triggered = [engine processLogEventWithProcess:@"fmfd"
@@ -162,10 +189,10 @@ static void testForegroundStateProtectsLocalRefresh(void) {
 
     // The old fixed 12s window let a local refresh + unrelated push through after 12 seconds
     // while the app was still foreground. The foreground state must keep it suppressed.
-    [engine processLogEventWithProcess:@"FindMy"
-                             subsystem:@"com.apple.UIKit"
-                              category:@"AppLifecycle"
-                               message:@"FMAppDelegate applicationWillEnterForeground(_:)"
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
                              timestamp:t0];
     [engine processLogEventWithProcess:@"fmfd"
                              subsystem:@"com.apple.icloud.fmfd"
@@ -182,10 +209,10 @@ static void testForegroundStateProtectsLocalRefresh(void) {
                "Foreground suppression is labelled self-open");
 
     // Once the app is in the background, the same local refresh is no longer protected.
-    [engine processLogEventWithProcess:@"FindMy"
-                             subsystem:@"com.apple.UIKit"
-                              category:@"AppLifecycle"
-                               message:@"FMAppDelegate applicationDidEnterBackground(_:)"
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"Process"
+                               message:@"[application<com.apple.findmy>:7727] Setting process visibility to: Background"
                              timestamp:[t0 dateByAddingTimeInterval:15.0]];
     [engine processLogEventWithProcess:@"fmfd"
                              subsystem:@"com.apple.icloud.fmfd"
@@ -209,10 +236,10 @@ static void testBackgroundGrace(void) {
     cfg.cooldownSeconds = 0;
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
 
-    [engine processLogEventWithProcess:@"FindMy"
-                             subsystem:@"com.apple.UIKit"
-                              category:@"AppLifecycle"
-                               message:@"FMAppDelegate applicationDidEnterBackground(_:)"
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"Process"
+                               message:@"[application<com.apple.findmy>:7727] Setting process visibility to: Background"
                              timestamp:t0];
     FMADetectionResult *grace = [engine processLogEventWithProcess:@"fmfd"
                                                          subsystem:@"com.apple.icloud.fmfd"
@@ -239,10 +266,10 @@ static void testLifecyclePhrasePrecision(void) {
     // A background assertion acquired by the running app mentions "background" but is not a
     // transition to the background; it must not end the foreground suppression.
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine processLogEventWithProcess:@"FindMy"
-                             subsystem:@"com.apple.UIKit"
-                              category:@"AppLifecycle"
-                               message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
                              timestamp:t0];
     [engine processLogEventWithProcess:@"runningboardd"
                              subsystem:@"com.apple.runningboard"
@@ -259,11 +286,11 @@ static void testLifecyclePhrasePrecision(void) {
 
     // The explicit SpringBoard visibility transition does end it.
     FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine2 processLogEventWithProcess:@"FindMy"
-                              subsystem:@"com.apple.UIKit"
-                               category:@"AppLifecycle"
-                                message:@"FMAppDelegate applicationDidBecomeActive(_:)"
-                              timestamp:t0];
+    [engine2 processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
     [engine2 processLogEventWithProcess:@"SpringBoard"
                               subsystem:@"com.apple.FrontBoard"
                                category:@"Process"
@@ -278,6 +305,45 @@ static void testLifecyclePhrasePrecision(void) {
                "SpringBoard visibility background ends suppression after the grace");
 }
 
+static void testVisibilityUnknownEndsSelfOpen(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700029600];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    // Production foreground marker (SpringBoard com.apple.FrontBoard line).
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
+    FMADetectionResult *suppressed = [engine processLogEventWithProcess:@"fmfd"
+                                                              subsystem:@"com.apple.icloud.fmfd"
+                                                               category:@"locate"
+                                                                message:@"publishLocation requested"
+                                                              timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(suppressed != nil && !suppressed.triggered, "Foreground state suppresses a local refresh");
+
+    // Real-device capture: leaving the app logs "Setting process visibility to: Unknown".
+    FMADetectionResult *marker = [engine processLogEventWithProcess:@"SpringBoard"
+                                                          subsystem:@"com.apple.FrontBoard"
+                                                           category:@"Process"
+                                                            message:@"[application<com.apple.findmy>:7727] Setting process visibility to: Unknown"
+                                                          timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(marker == nil && [engine.lastDropReason isEqualToString:@"self-background-marker"],
+               "Visibility Unknown is reported as a background marker");
+
+    FMADetectionResult *after = [engine processLogEventWithProcess:@"fmfd"
+                                                         subsystem:@"com.apple.icloud.fmfd"
+                                                          category:@"locate"
+                                                           message:@"publishLocation requested"
+                                                         timestamp:[t0 dateByAddingTimeInterval:10.0]];
+    assertTrue(after != nil && after.triggered,
+               "Visibility Unknown ends the self-open suppression after the grace");
+}
+
 static void testForegroundStateCap(void) {
     NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700026000];
     FMAConfig *cfg = [FMAConfig defaultConfig];
@@ -286,10 +352,10 @@ static void testForegroundStateCap(void) {
     cfg.cooldownSeconds = 0;
 
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine processLogEventWithProcess:@"FindMy"
-                             subsystem:@"com.apple.UIKit"
-                              category:@"AppLifecycle"
-                               message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
                              timestamp:t0];
     [engine processLogEventWithProcess:@"fmfd"
                              subsystem:@"com.apple.icloud.fmfd"
@@ -305,11 +371,11 @@ static void testForegroundStateCap(void) {
 
     // A missing background line must not suppress forever.
     FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine2 processLogEventWithProcess:@"FindMy"
-                              subsystem:@"com.apple.UIKit"
-                               category:@"AppLifecycle"
-                                message:@"FMAppDelegate applicationDidBecomeActive(_:)"
-                              timestamp:t0];
+    [engine2 processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
     [engine2 processLogEventWithProcess:@"fmfd"
                               subsystem:@"com.apple.icloud.fmfd"
                                category:@"_"
@@ -332,11 +398,11 @@ static void testRemoteCommandBypassesSelfOpen(void) {
 
     // Device locate command arriving 1s after the user opens FindMy: it is remote evidence.
     FMADetectionEngine *deviceEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [deviceEngine processLogEventWithProcess:@"FindMy"
-                                  subsystem:@"com.apple.UIKit"
-                                   category:@"AppLifecycle"
-                                    message:@"FMAppDelegate applicationDidBecomeActive(_:)"
-                                  timestamp:t0];
+    [deviceEngine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
     FMADetectionResult *device = [deviceEngine processLogEventWithProcess:@"findmydeviced"
                                                                subsystem:@"com.apple.icloud.findmydeviced"
                                                                 category:@"_"
@@ -348,11 +414,11 @@ static void testRemoteCommandBypassesSelfOpen(void) {
 
     // The Secure Locations contact chain is also remote evidence.
     FMADetectionEngine *friendsEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [friendsEngine processLogEventWithProcess:@"FindMy"
-                                   subsystem:@"com.apple.UIKit"
-                                    category:@"AppLifecycle"
-                                     message:@"FMAppDelegate applicationDidBecomeActive(_:)"
-                                   timestamp:t0];
+    [friendsEngine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
     [friendsEngine processLogEventWithProcess:@"findmydeviced"
                                    subsystem:@"com.apple.icloud.findmydeviced"
                                     category:@"secureLocations"
@@ -537,7 +603,7 @@ static void testBugFixesRegression(void) {
                                                                   category:@"connection"
                                                                    message:@"Setting enabled topics: (com.apple.icloud.fmip, com.apple.icloud.fmf)"
                                                                  timestamp:t0];
-    assertTrue(apsdSetup == nil || !apsdSetup.triggered, "apsd enabled topics setup does not false-trigger in sensitive mode");
+    assertTrue(apsdSetup == nil, "apsd lines are ignored (not subscribed)");
 
     // SpringBoard deactivate/inactive must NOT suppress subsequent fmfd alert
     FMAConfig *balCfg = [FMAConfig defaultConfig];
@@ -612,27 +678,28 @@ static void testFindMyAppBackgroundLogDoesNotSuppress(void) {
     cfg.ignoreSelfFindMy = YES;
     cfg.cooldownSeconds = 0;
 
-    // Routine Find My app background log must not count as the user opening Find My.
+    // A routine SpringBoard line that mentions the app (process state, not a transition) must
+    // not count as the user opening Find My.
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine processLogEventWithProcess:@"FindMy"
-                             subsystem:@"com.apple.icloud.SPOwner"
-                              category:@"secureLocations"
-                               message:@"SPSecureLocationsManager interruptionHandler <private>"
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.SpringBoard"
+                              category:@"Common"
+                               message:@"Application process state changed for com.apple.findmy: <SBApplicationProcessState: pid: 7727; taskState: Running; visibility: Foreground>"
                              timestamp:t0];
     FMADetectionResult *alert = [engine processLogEventWithProcess:@"fmfd"
                                                          subsystem:@"com.apple.icloud.fmfd"
                                                           category:@"locate"
                                                            message:@"publishLocation requested"
                                                          timestamp:[t0 dateByAddingTimeInterval:1.0]];
-    assertTrue(alert != nil && alert.triggered, "Background FindMy log does not suppress a remote lookup alert");
+    assertTrue(alert != nil && alert.triggered, "Routine Find My mention does not suppress a remote lookup alert");
 
     // An explicit foreground activation still suppresses the self-open window.
     FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine2 processLogEventWithProcess:@"FindMy"
-                              subsystem:@"com.apple.UIKit"
-                               category:@"AppLifecycle"
-                                message:@"FMAppDelegate applicationDidBecomeActive(_:)"
-                              timestamp:t0];
+    [engine2 processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
     FMADetectionResult *suppressed = [engine2 processLogEventWithProcess:@"fmfd"
                                                                subsystem:@"com.apple.icloud.fmfd"
                                                                 category:@"locate"
@@ -1018,26 +1085,28 @@ static void testPushActivityOrdering(void) {
     cfg.sensitivity = FMASensitivityBalanced;
     cfg.cooldownSeconds = 0;
 
-    // Activity 8 seconds before the push cannot have been caused by it.
+    // A push receipt arriving after unrelated activity stays evidence-only; it cannot validate
+    // activity that happened before it, and receipts never alert by themselves.
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
     [engine processLogEventWithProcess:@"fmfd"
                              subsystem:@"com.apple.icloud.fmfd"
                               category:@"_"
                                message:@"Location updates received."
                              timestamp:t0];
-    FMADetectionResult *late = [engine processLogEventWithProcess:@"apsd"
-                                                        subsystem:@"com.apple.apsd"
-                                                         category:@"push"
-                                                          message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+    FMADetectionResult *late = [engine processLogEventWithProcess:@"fmfd"
+                                                        subsystem:@"com.apple.icloud.fmfd"
+                                                         category:@"_"
+                                                          message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
                                                         timestamp:[t0 dateByAddingTimeInterval:8.0]];
     assertTrue(late != nil && !late.triggered, "Balanced: activity 8s before the push does not trigger");
+    assertTrue([late.verdict isEqualToString:@"push-evidence"], "A late push receipt stays evidence");
 
-    // Activity that follows the push is still correlated, at medium confidence.
+    // Activity that follows the push is correlated, at medium confidence.
     FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine2 processLogEventWithProcess:@"apsd"
-                              subsystem:@"com.apple.apsd"
-                               category:@"push"
-                                message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+    [engine2 processLogEventWithProcess:@"fmfd"
+                              subsystem:@"com.apple.icloud.fmfd"
+                               category:@"_"
+                                message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
                               timestamp:t0];
     FMADetectionResult *after = [engine2 processLogEventWithProcess:@"fmfd"
                                                           subsystem:@"com.apple.icloud.fmfd"
@@ -1047,21 +1116,22 @@ static void testPushActivityOrdering(void) {
     assertTrue(after != nil && after.triggered, "Balanced: activity after the push triggers");
     assertTrue([after.confidence isEqualToString:@"medium"], "Balanced: push + ordinary activity is medium confidence");
 
-    // Log delivery can reorder the pair; a nearly simultaneous activity still counts.
+    // Receipts delivered after the activity do not turn it into an alert (receipts are evidence
+    // only), even when the two lines arrive close together.
     FMADetectionEngine *engine3 = [[FMADetectionEngine alloc] initWithConfig:cfg];
     [engine3 processLogEventWithProcess:@"fmfd"
                               subsystem:@"com.apple.icloud.fmfd"
                                category:@"_"
                                 message:@"Location updates received."
                               timestamp:t0];
-    FMADetectionResult *near = [engine3 processLogEventWithProcess:@"apsd"
-                                                         subsystem:@"com.apple.apsd"
-                                                          category:@"push"
-                                                           message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+    FMADetectionResult *near = [engine3 processLogEventWithProcess:@"fmfd"
+                                                         subsystem:@"com.apple.icloud.fmfd"
+                                                          category:@"_"
+                                                           message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
                                                          timestamp:[t0 dateByAddingTimeInterval:1.5]];
-    assertTrue(near != nil && near.triggered, "Balanced: activity within the reorder tolerance still correlates");
+    assertTrue(near != nil && !near.triggered, "Balanced: a receipt after the activity stays evidence");
 
-    // Strict does not correlate a push with prior activity at all.
+    // Strict has the same shape.
     FMAConfig *strictCfg = [FMAConfig defaultConfig];
     strictCfg.sensitivity = FMASensitivityStrict;
     strictCfg.cooldownSeconds = 0;
@@ -1071,10 +1141,10 @@ static void testPushActivityOrdering(void) {
                                    category:@"_"
                                     message:@"Location updates received."
                                   timestamp:t0];
-    FMADetectionResult *strictLate = [strictEngine processLogEventWithProcess:@"apsd"
-                                                                   subsystem:@"com.apple.apsd"
-                                                                    category:@"push"
-                                                                     message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+    FMADetectionResult *strictLate = [strictEngine processLogEventWithProcess:@"fmfd"
+                                                                   subsystem:@"com.apple.icloud.fmfd"
+                                                                    category:@"_"
+                                                                     message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
                                                                    timestamp:[t0 dateByAddingTimeInterval:1.5]];
     assertTrue(strictLate != nil && !strictLate.triggered, "Strict: nearby prior activity alone does not trigger");
 }
@@ -1116,11 +1186,11 @@ static void testStrictRequiresExplicitCommands(void) {
 
     // Device locate commands keep working.
     FMADetectionEngine *engine3 = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [engine3 processLogEventWithProcess:@"apsd"
-                              subsystem:@"com.apple.apsd"
-                               category:@"push"
-                                message:@"Received incoming push for topic com.apple.icloud.fmip"
-                              timestamp:t0];
+    [engine3 processLogEventWithProcess:@"findmydeviced"
+        subsystem:@"com.apple.icloud.FMCore"
+         category:@"APS"
+          message:@"Received APS message on topic <private>: <private>"
+        timestamp:t0];
     FMADetectionResult *device = [engine3 processLogEventWithProcess:@"findmydeviced"
                                                           subsystem:@"com.apple.icloud.findmydeviced"
                                                            category:@"_"
@@ -1147,11 +1217,11 @@ static void testCaptureVerdicts(void) {
     assertTrue(noise == nil && [noiseEngine.lastDropReason isEqualToString:@"noise"], "Noise drop reason is reported");
 
     FMADetectionEngine *markerEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    FMADetectionResult *marker = [markerEngine processLogEventWithProcess:@"FindMy"
-                                                               subsystem:@"com.apple.UIKit"
-                                                                category:@"AppLifecycle"
-                                                                 message:@"FMAppDelegate applicationDidBecomeActive(_:)"
-                                                               timestamp:t0];
+    FMADetectionResult *marker = [markerEngine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
     assertTrue(marker == nil && [markerEngine.lastDropReason isEqualToString:@"self-open-marker"],
                "Self-open marker drop reason is reported");
 
@@ -1190,11 +1260,11 @@ static void testCaptureVerdicts(void) {
 
     // A trigger inside the self-open window carries the self-open reason.
     FMADetectionEngine *selfEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [selfEngine processLogEventWithProcess:@"FindMy"
-                                 subsystem:@"com.apple.UIKit"
-                                  category:@"AppLifecycle"
-                                   message:@"FMAppDelegate applicationDidBecomeActive(_:)"
-                                 timestamp:t0];
+    [selfEngine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
     FMADetectionResult *selfSuppressed = [selfEngine processLogEventWithProcess:@"fmfd"
                                                                     subsystem:@"com.apple.icloud.fmfd"
                                                                      category:@"_"
@@ -1230,6 +1300,7 @@ int main(int argc, const char * argv[]) {
         testForegroundStateProtectsLocalRefresh();
         testBackgroundGrace();
         testLifecyclePhrasePrecision();
+        testVisibilityUnknownEndsSelfOpen();
         testForegroundStateCap();
         testRemoteCommandBypassesSelfOpen();
         testRemoteCommandUsesConfiguredCooldown();
