@@ -8,6 +8,12 @@
 	<false/>
 	<key>com.apple.private.security.no-sandbox</key>
 	<true/>
+	<!-- Required to write inside the RootHide jailbreak root
+	     (/var/containers/Bundle/Application/.jbroot-*): without this the
+	     sandbox returns EPERM even for root and the LaunchDaemon plist can
+	     never be installed. -->
+	<key>com.apple.private.security.storage.AppBundles</key>
+	<true/>
 	<key>com.apple.security.exception.files.absolute-path.read-write</key>
 	<array>
 		<string>/</string>
