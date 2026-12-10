@@ -32,7 +32,7 @@ enum DetectionSensitivity: Int, Codable, CaseIterable, Identifiable {
 
     var description: String {
         switch self {
-        case .strict: return "需同时匹配 APNs 推送唤醒与定位进程活动，误报极低"
+        case .strict: return "需同时匹配 APNs 推送唤醒与明确的定位指令，误报极低"
         case .balanced: return "匹配推送链或强定位指令即报警，兼顾准确率与灵敏度"
         case .sensitive: return "捕获任一查找相关推送或定位调用即报警，适合调试"
         }
@@ -127,9 +127,10 @@ struct AlertConfig: Codable, Equatable {
     static func ensureDirectory() {
         let fm = FileManager.default
         if !fm.fileExists(atPath: FMAPaths.stateDir) {
-            try? fm.createDirectory(atPath: FMAPaths.stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o777])
+            try? fm.createDirectory(atPath: FMAPaths.stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
-        chmod(FMAPaths.stateDir, 0o777)
+        // Only the app (mobile) and the root daemon need this directory.
+        chmod(FMAPaths.stateDir, 0o700)
     }
 
     static func load() -> AlertConfig {
@@ -179,7 +180,7 @@ struct AlertConfig: Codable, Equatable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(self) {
             try? data.write(to: URL(fileURLWithPath: FMAPaths.configPath), options: .atomic)
-            chmod(FMAPaths.configPath, 0o666)
+            chmod(FMAPaths.configPath, 0o600)
         }
         if notifyDaemon {
             fmaPostDarwinNotification(FMAPaths.darwinConfigChanged)

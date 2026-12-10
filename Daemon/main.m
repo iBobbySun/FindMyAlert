@@ -2,6 +2,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 #import <os/log.h>
+#import <pwd.h>
 #import <signal.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -25,17 +26,29 @@ typedef int (*FMAMemoryStatusControlFn)(uint32_t command, pid_t pid, uint32_t fl
 @property (nonatomic, copy) NSString *lastDeliveryResult;
 @property (nonatomic, strong, nullable) NSDate *lastEventAt;
 @property (nonatomic, strong) dispatch_queue_t stateQueue;
+@property (nonatomic, copy, nullable) NSString *lastStatusKey;
+@property (nonatomic, assign) BOOL hasWrittenStatus;
 @end
 
 static FMADaemonRuntime *gRuntime = nil;
 
+// The state directory holds notification templates and the recorded events: the app (mobile)
+// and the root daemon need it, nothing else should reach it. The daemon may create it first, so
+// hand it to mobile and fall back to the old permissive mode only if that fails.
 static void FMAEnsureStateDirectory(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:kFMAStateDir]) {
         [fm createDirectoryAtPath:kFMAStateDir
       withIntermediateDirectories:YES
-                       attributes:@{NSFilePosixPermissions: @0777}
+                       attributes:@{NSFilePosixPermissions: @0700}
                             error:nil];
+    }
+    struct passwd *mobile = getpwnam("mobile");
+    uid_t owner = mobile ? mobile->pw_uid : (uid_t)501;
+    gid_t group = mobile ? mobile->pw_gid : (gid_t)501;
+    if (chown(kFMAStateDir.UTF8String, owner, group) == 0) {
+        chmod(kFMAStateDir.UTF8String, 0700);
+        return;
     }
     chmod(kFMAStateDir.UTF8String, 0777);
 }
@@ -76,19 +89,42 @@ static NSString *FMAISODateNow(NSDate *date) {
 - (void)writePidFile {
     NSString *pidStr = [NSString stringWithFormat:@"%d\n", getpid()];
     [pidStr writeToFile:kFMADaemonPidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    chmod(kFMADaemonPidPath.UTF8String, 0666);
+    chmod(kFMADaemonPidPath.UTF8String, 0644);
 }
 
 - (void)removePidFile {
     [[NSFileManager defaultManager] removeItemAtPath:kFMADaemonPidPath error:nil];
 }
 
+- (NSString *)streamStateString {
+    if (self.streamActive) return @"receiving";
+    return self.lastError.length > 0 ? @"error" : @"connecting";
+}
+
 - (void)writeStatusSnapshotOnQueue {
+    NSString *streamState = [self streamStateString];
+    // Skip the write when nothing observable has changed: the heartbeat used to rewrite the
+    // same JSON every 15 seconds even when the daemon was idle.
+    NSString *statusKey = [NSString stringWithFormat:@"%d|%llu|%llu|%llu|%@|%@|%@",
+                           self.streamActive,
+                           (unsigned long long)self.eventsProcessed,
+                           (unsigned long long)self.alertsTriggered,
+                           (unsigned long long)self.logStream.droppedEventCount,
+                           self.lastError ?: @"",
+                           self.lastDeliveryResult ?: @"",
+                           streamState];
+    if (self.hasWrittenStatus && [statusKey isEqualToString:self.lastStatusKey]) {
+        return;
+    }
+    self.hasWrittenStatus = YES;
+    self.lastStatusKey = statusKey;
+
     NSDictionary *status = @{
         @"pid": @(getpid()),
         @"startedAt": FMAISODateNow(self.startedAt),
         @"updatedAt": FMAISODateNow([NSDate date]),
         @"streamActive": @(self.streamActive),
+        @"streamState": streamState,
         @"eventsProcessed": @(self.eventsProcessed),
         @"alertsTriggered": @(self.alertsTriggered),
         @"droppedEvents": @(self.logStream.droppedEventCount),
@@ -99,7 +135,7 @@ static NSString *FMAISODateNow(NSDate *date) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:status options:NSJSONWritingPrettyPrinted error:nil];
     if (data) {
         [data writeToFile:kFMADaemonStatusPath atomically:YES];
-        chmod(kFMADaemonStatusPath.UTF8String, 0666);
+        chmod(kFMADaemonStatusPath.UTF8String, 0644);
     }
 }
 
@@ -199,7 +235,11 @@ static NSString *FMAISODateNow(NSDate *date) {
                                                                              timestamp:timestamp];
             if (!result) return;
 
-            if (([process isEqualToString:@"findmydeviced"] || [process isEqualToString:@"fmfd"]) &&
+            // Diagnostic evidence lines copy raw system log content into the unified log and
+            // reveal the daemon's presence, so they are only emitted in the opt-in debug mode.
+            BOOL includeDebugLogs = strongSelf.engine.config.includeDebugLogs;
+            if (includeDebugLogs &&
+                ([process isEqualToString:@"findmydeviced"] || [process isEqualToString:@"fmfd"]) &&
                 ([message containsString:@"Received APS message"] ||
                  [message containsString:@"Received Location Command Push"] ||
                  [message containsString:@"startLocationMonitoring"])) {
@@ -218,9 +258,11 @@ static NSString *FMAISODateNow(NSDate *date) {
 
             if (result.triggered) {
                 strongSelf.alertsTriggered += 1;
-                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
-                                 "FindMyAlert alert type=%{public}@ process=%{public}@ subsystem=%{public}@ category=%{public}@ message=%{public}@",
-                                 result.trackType, result.process, subsystem ?: @"", category ?: @"", message ?: @"");
+                if (includeDebugLogs) {
+                    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                     "FindMyAlert alert type=%{public}@ process=%{public}@ subsystem=%{public}@ category=%{public}@ message=%{public}@",
+                                     result.trackType, result.process, subsystem ?: @"", category ?: @"", message ?: @"");
+                }
                 NSString *title = nil;
                 NSString *subtitle = nil;
                 NSString *body = nil;
@@ -263,6 +305,7 @@ static NSString *FMAISODateNow(NSDate *date) {
 
 - (void)stop {
     [self.logStream stop];
+    [FMANotifier flushRawLogs];
     [self removePidFile];
 }
 
@@ -333,9 +376,10 @@ int main(int argc, char *argv[]) {
         });
         dispatch_resume(sigintSrc);
 
-        // Periodic heartbeat & log/event trim every 15s (serialized on stateQueue)
+        // Periodic heartbeat & log/event trim every 60s (serialized on stateQueue). The trims
+        // only stat the files now, and the status write is skipped when nothing has changed.
         dispatch_source_t heartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-        dispatch_source_set_timer(heartbeatTimer, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), 15 * NSEC_PER_SEC, 2 * NSEC_PER_SEC);
+        dispatch_source_set_timer(heartbeatTimer, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), 60 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
         dispatch_source_set_event_handler(heartbeatTimer, ^{
             [gRuntime performPeriodicMaintenance];
         });

@@ -20,9 +20,15 @@ struct FindMyAlertApp: App {
                     controller.refreshAll()
                 }
                 .onChange(of: scenePhase) { newPhase in
-                    if newPhase == .active {
+                    switch newPhase {
+                    case .active:
                         notificationManager.refreshAuthorizationStatus()
+                        controller.resumePolling()
                         controller.refreshAll()
+                    case .background:
+                        controller.pausePolling()
+                    default:
+                        break
                     }
                 }
         }

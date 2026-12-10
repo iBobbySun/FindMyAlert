@@ -12,6 +12,8 @@ typedef void (^FMAStreamStatusCallback)(BOOL active, NSString * _Nullable errorM
 
 @interface FMALiveLogStream : NSObject
 
+/// YES once the current stream has delivered at least one event. A stream that activated but
+/// never delivers anything is not considered active.
 @property (nonatomic, assign, readonly) BOOL isActive;
 /// Number of events received through the live stream since it was (re)started.
 @property (nonatomic, assign, readonly) uint64_t receivedEventCount;
@@ -25,6 +27,12 @@ typedef void (^FMAStreamStatusCallback)(BOOL active, NSString * _Nullable errorM
 - (void)start;
 - (void)stop;
 - (void)restartWithIncludeDebugLogs:(BOOL)includeDebugLogs;
+
+/// Stream-level relevance filter: whether an event from `process` whose composed message is
+/// `message` should reach the daemon. The per-process message conditions live here instead of
+/// in the stream predicate, because diagnosticd's server-side filter cannot match message text.
+/// Exposed for unit tests.
++ (BOOL)isRelevantEventProcess:(NSString *)process message:(nullable NSString *)message;
 
 @end
 

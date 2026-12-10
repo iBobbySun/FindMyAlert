@@ -2,6 +2,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <poll.h>
+#import <pwd.h>
 #import <signal.h>
 #import <spawn.h>
 #import <string.h>
@@ -29,13 +30,22 @@ static const NSTimeInterval kFMASyncToolTimeoutSeconds = 15.0;
 
 extern char **environ;
 
+// Keep the state directory reachable for the app (mobile) and the root daemon only. The helper
+// is one of the writers of this directory, so it applies the same ownership as the daemon.
 static void FMAEnsureStateDir(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:kFMAStateDir]) {
         [fm createDirectoryAtPath:kFMAStateDir
       withIntermediateDirectories:YES
-                       attributes:@{NSFilePosixPermissions: @0777}
+                       attributes:@{NSFilePosixPermissions: @0700}
                             error:nil];
+    }
+    struct passwd *mobile = getpwnam("mobile");
+    uid_t owner = mobile ? mobile->pw_uid : (uid_t)501;
+    gid_t group = mobile ? mobile->pw_gid : (gid_t)501;
+    if (chown(kFMAStateDir.UTF8String, owner, group) == 0) {
+        chmod(kFMAStateDir.UTF8String, 0700);
+        return;
     }
     chmod(kFMAStateDir.UTF8String, 0777);
 }
@@ -347,7 +357,7 @@ static void FMATruncateDaemonLogIfNeeded(void) {
     NSRange tailRange = NSMakeRange(data.length - kFMADaemonLogKeepBytes, kFMADaemonLogKeepBytes);
     NSData *tail = [data subdataWithRange:tailRange];
     [tail writeToFile:kFMADaemonLogPath atomically:YES];
-    chmod(kFMADaemonLogPath.UTF8String, 0666);
+    chmod(kFMADaemonLogPath.UTF8String, 0600);
 }
 
 static int FMAStopDaemonInternal(BOOL unloadLaunchd) {
@@ -475,7 +485,7 @@ static int FMAStartDaemon(NSString *daemonPath) {
         return 2;
     }
 
-    chmod(kFMADaemonLogPath.UTF8String, 0666);
+    chmod(kFMADaemonLogPath.UTF8String, 0600);
     usleep(350000); // wait 350ms to verify daemon did not exit immediately
 
     int childStatus = 0;
@@ -657,7 +667,7 @@ static int FMARoothideUninstall(void) {
 static int FMAClearFile(NSString *path) {
     FMAEnsureStateDir();
     [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    chmod(path.UTF8String, 0666);
+    chmod(path.UTF8String, 0644);
     FMAPrintJSON(@{@"ok": @YES});
     return 0;
 }

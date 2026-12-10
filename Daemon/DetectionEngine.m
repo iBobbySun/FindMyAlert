@@ -1,4 +1,5 @@
 #import "DetectionEngine.h"
+#import <math.h>
 #import <os/log.h>
 
 NSString * const kFMAStateDir = @"/var/mobile/Library/Preferences/FindMyAlert";
@@ -20,6 +21,9 @@ NSString * const kFMATrackTypeGeneric = @"findMyGeneric";
 static const NSTimeInterval kFMASelfOpenWindowSeconds = 12.0;
 static const NSTimeInterval kFMAPushCorrelationWindowSeconds = 15.0;
 static const NSTimeInterval kFMALocationCorrelationWindowSeconds = 10.0;
+// Cross-process log delivery can reorder a push line and the activity it caused. Only a nearly
+// simultaneous pair may be correlated in either direction; anything older is unrelated.
+static const NSTimeInterval kFMAOutOfOrderToleranceSeconds = 2.0;
 
 static NSString *FMAStringOrDefault(id val, NSString *fallback) {
     if ([val isKindOfClass:[NSString class]]) {
@@ -47,6 +51,12 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         return [(NSNumber *)val integerValue];
     }
     return fallback;
+}
+
+static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolerance) {
+    if (time == nil || reference == nil) return NO;
+    NSTimeInterval delta = [time timeIntervalSinceReferenceDate] - [reference timeIntervalSinceReferenceDate];
+    return fabs(delta) <= tolerance;
 }
 
 @implementation FMAConfig
@@ -443,7 +453,9 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     } else if ([procLower isEqualToString:@"fmfd"] || [procLower isEqualToString:@"findmylocateagent"]) {
         if (!isPushOnlyLog) {
             eventTrackType = kFMATrackTypeFriends;
-            NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"startupdatinglocation", @"refresh", @"push", @"command"];
+            // Only location activity counts as a moderate signal: refresh / push / command
+            // describe message bookkeeping and fired on nearly every fmfd line.
+            NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"startupdatinglocation"];
             BOOL hasRecentLocalClientSession = (self.lastFMFLocalClientSessionTime != nil &&
                                                 [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] >= 0 &&
                                                 [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] <= 3.0);
@@ -522,22 +534,29 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     switch (self.config.sensitivity) {
         case FMASensitivityStrict: {
-            if ((hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) || secureStartCorrelated) {
-                shouldTrigger = YES;
-                confidence = @"high";
-            } else if (hitSignalA && (hasRecentModerateB || hasRecentC)) {
+            // Strict only trusts explicit commands: strong locate evidence that follows a
+            // same-type push, or the Secure Locations command-push chain. Ordinary activity is
+            // not enough here.
+            if (secureStartCorrelated || (hasRecentPush && hitSignalBStrong)) {
                 shouldTrigger = YES;
                 confidence = @"high";
             }
             break;
         }
         case FMASensitivityBalanced: {
-            if ((hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) || secureStartCorrelated) {
+            if (secureStartCorrelated || (hasRecentPush && hitSignalBStrong)) {
                 shouldTrigger = YES;
                 confidence = @"high";
-            } else if (hitSignalA && (hasRecentModerateB || hasRecentC)) {
+            } else if (hasRecentPush && (hitSignalBModerate || hitSignalC)) {
+                // Push + ordinary activity is real evidence, but not command-level evidence.
                 shouldTrigger = YES;
-                confidence = @"high";
+                confidence = @"medium";
+            } else if (hitSignalA && (FMATimeIsNear(self.lastModerateSignalTime, now, kFMAOutOfOrderToleranceSeconds) ||
+                                      FMATimeIsNear(self.lastLocationdSignalTime, now, kFMAOutOfOrderToleranceSeconds))) {
+                // The push line was delivered after the activity it caused; only a nearly
+                // simultaneous pair counts, anything older is unrelated to this push.
+                shouldTrigger = YES;
+                confidence = @"medium";
             } else if (hitSignalBStrong && (!hitSecureLocationsStart || hasRecentPush)) {
                 shouldTrigger = YES;
                 confidence = @"high";
@@ -580,7 +599,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         }
     }
 
-    if (isSecureLocationsEvent &&
+    if (self.config.includeDebugLogs && isSecureLocationsEvent &&
         ([msgLower containsString:@"startlocationmonitoring"] ||
          [msgLower containsString:@"received location command push"])) {
         long long selfMs = self.lastSelfFindMyOpenTime

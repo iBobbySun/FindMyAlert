@@ -37,6 +37,101 @@
 static const unsigned long long kFMAStreamFlagInfo = 0x01ULL;
 static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
 
+// Liveness: a healthy stream must deliver the daemon's own probe line back to us. Two probes in
+// a row with nothing delivered mean the stream went silent without an invalidation callback.
+static const NSTimeInterval kFMALivenessProbeIntervalSeconds = 300.0;
+static const NSTimeInterval kFMALivenessCheckDelaySeconds = 20.0;
+
+// Stream-level relevance rules. These message conditions used to be part of the stream
+// predicate, but diagnosticd only supports pid / process / processImagePath / subsystem /
+// category server-side, so they were evaluated only after every line of the watched processes
+// had already been delivered. Filtering here keeps exactly the same set of events at a
+// fraction of the cost. Keep the keyword lists in sync with DetectionEngine.
+typedef NS_ENUM(NSInteger, FMAMessageFilterKind) {
+    FMAMessageFilterKindUnwatched = 0,
+    FMAMessageFilterKindAlways,
+    FMAMessageFilterKindApsd,
+    FMAMessageFilterKindLocationd,
+    FMAMessageFilterKindSpringBoard,
+};
+
+static BOOL FMAContainsAnyKeyword(NSString *haystack, NSArray<NSString *> *keywords) {
+    if (haystack.length == 0) return NO;
+    for (NSString *keyword in keywords) {
+        if ([haystack rangeOfString:keyword options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSArray<NSString *> *FMAApsdMessageKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[@"fmip", @"fmf", @"findmy", @"fmd"];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMALocationdMessageKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[@"fmfd", @"findmydeviced", @"findmylocateagent"];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMASpringBoardMessageKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[@"com.apple.findmy"];
+    });
+    return keywords;
+}
+
+static BOOL FMAProcessIsFindMyDaemon(NSString *process) {
+    static NSArray<NSString *> *names = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        names = @[@"fmfd", @"findmydeviced", @"findmylocateagent", @"FindMy"];
+    });
+    for (NSString *name in names) {
+        if ([process caseInsensitiveCompare:name] == NSOrderedSame) return YES;
+    }
+    return NO;
+}
+
+static FMAMessageFilterKind FMAFilterKindForProcess(NSString *process) {
+    if (process.length == 0) return FMAMessageFilterKindUnwatched;
+    if (FMAProcessIsFindMyDaemon(process)) return FMAMessageFilterKindAlways;
+    if ([process caseInsensitiveCompare:@"apsd"] == NSOrderedSame) return FMAMessageFilterKindApsd;
+    if ([process caseInsensitiveCompare:@"locationd"] == NSOrderedSame) return FMAMessageFilterKindLocationd;
+    if ([process caseInsensitiveCompare:@"SpringBoard"] == NSOrderedSame ||
+        [process caseInsensitiveCompare:@"runningboardd"] == NSOrderedSame) {
+        return FMAMessageFilterKindSpringBoard;
+    }
+    return FMAMessageFilterKindUnwatched;
+}
+
+static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message) {
+    switch (kind) {
+        case FMAMessageFilterKindUnwatched:
+            return NO;
+        case FMAMessageFilterKindAlways:
+            return YES;
+        case FMAMessageFilterKindApsd:
+            return FMAContainsAnyKeyword(message, FMAApsdMessageKeywords());
+        case FMAMessageFilterKindLocationd:
+            return FMAContainsAnyKeyword(message, FMALocationdMessageKeywords());
+        case FMAMessageFilterKindSpringBoard:
+            return FMAContainsAnyKeyword(message, FMASpringBoardMessageKeywords());
+    }
+    return NO;
+}
+
 @interface FMALiveLogStream ()
 @property (nonatomic, assign, readwrite) BOOL isActive;
 @property (nonatomic, assign, readwrite) uint64_t receivedEventCount;
@@ -53,6 +148,13 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
 @end
 
 @implementation FMALiveLogStream
+
++ (BOOL)isRelevantEventProcess:(NSString *)process message:(NSString *)message {
+    if (process.length == 0) return NO;
+    FMAMessageFilterKind kind = FMAFilterKindForProcess(process);
+    if (kind == FMAMessageFilterKindUnwatched) return NO;
+    return FMAMessageFilterPasses(kind, message);
+}
 
 - (instancetype)initWithIncludeDebugLogs:(BOOL)includeDebugLogs
                            eventCallback:(FMALogEventCallback)eventCallback
@@ -208,21 +310,24 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
                 [stream setQueue:queue];
             }
 
-            // Narrow high-volume daemons (SpringBoard, locationd, apsd, runningboardd) at kernel/predicate level.
-            // The daemon's own process is included so the startup self-check log below can be observed.
+            // The watch list names processes only: diagnosticd's server-side stream filter
+            // supports pid / process / processImagePath / subsystem / category, and anything
+            // message-based is evaluated after the line has already been delivered. The message
+            // conditions are applied in the event handler instead (see
+            // +isRelevantEventProcess:message:). The daemon's own process is included so the
+            // startup self-check and the liveness probe can be observed.
             NSString *selfName = NSProcessInfo.processInfo.processName ?: @"FindMyAlertDaemon";
             NSPredicate *predicate = [NSPredicate predicateWithFormat:
                 @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR "
-                 "(process == 'apsd' AND (eventMessage CONTAINS[c] 'fmip' OR eventMessage CONTAINS[c] 'fmf' OR eventMessage CONTAINS[c] 'findmy' OR eventMessage CONTAINS[c] 'fmd')) OR "
-                 "(process == 'locationd' AND (eventMessage CONTAINS[c] 'fmfd' OR eventMessage CONTAINS[c] 'findmydeviced' OR eventMessage CONTAINS[c] 'findmylocateagent')) OR "
-                 "((process == 'SpringBoard' OR process == 'runningboardd') AND eventMessage CONTAINS[c] 'com.apple.findmy')",
+                 "process == 'apsd' OR process == 'locationd' OR process == 'SpringBoard' OR process == 'runningboardd'",
                  selfName];
             if ([stream respondsToSelector:@selector(setFilterPredicate:)]) {
                 @try {
                     [stream setFilterPredicate:predicate];
                 } @catch (NSException *ex) {
+                    // Degraded fallback: keep the core Find My daemons only.
                     NSPredicate *fallback = [NSPredicate predicateWithFormat:
-                        @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR process == 'apsd'",
+                        @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy'",
                         selfName];
                     @try {
                         [stream setFilterPredicate:fallback];
@@ -234,7 +339,9 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
                 __strong typeof(weakSelf) innerSelf = weakSelf;
                 if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen || !event || !innerSelf.eventCallback) return;
 
-                // Any delivered event proves the live stream is actually working.
+                // Any delivered event proves the live stream is actually working, so health is
+                // reported before the relevance filter: a stream that delivers only lines the
+                // filter discards is still alive.
                 innerSelf.receivedEventCount += 1;
                 if (!innerSelf.isActive) {
                     innerSelf.isActive = YES;
@@ -249,9 +356,21 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
                 @try {
                     NSString *proc = [event process];
                     if (proc.length == 0) return;
+
+                    // Relevance filter. The watched-process list is already enforced by the
+                    // stream predicate; the message conditions live here so the message is only
+                    // composed (and only searched) for lines that can actually matter.
+                    BOOL isSelf = (selfName.length > 0 && [proc isEqualToString:selfName]);
+                    FMAMessageFilterKind kind = FMAFilterKindForProcess(proc);
+                    if (!isSelf && kind == FMAMessageFilterKindUnwatched) return;
+                    NSString *msg = [event composedMessage];
+                    if (!isSelf && kind != FMAMessageFilterKindAlways &&
+                        !FMAMessageFilterPasses(kind, msg)) {
+                        return;
+                    }
+
                     NSString *sub = [event subsystem];
                     NSString *cat = [event category];
-                    NSString *msg = [event composedMessage];
                     NSDate *dt = [event date];
                     innerSelf.eventCallback(proc, sub, cat, msg, dt);
                 } @catch (NSException *ex) {
@@ -282,14 +401,13 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
             }
 
             strongSelf.liveStream = stream;
-            strongSelf.isActive = YES;
             strongSelf.retryDelay = 2.0;
-            if (strongSelf.statusCallback) {
-                strongSelf.statusCallback(YES, nil);
-            }
+            // isActive is reported on the first delivered event; a stream that activated but
+            // never delivers anything must not show up as healthy.
 
             if ([stream respondsToSelector:@selector(activate)]) {
                 [stream activate];
+                [strongSelf scheduleLivenessProbeOnQueueForGeneration:gen];
 
                 // The private live stream can fail to activate silently (for example when diagnosticd
                 // rejects the request because com.apple.private.logging.stream is missing). Emit our own
@@ -318,6 +436,38 @@ static const unsigned long long kFMAStreamFlagDebug = 0x02ULL;
             }
         });
     }];
+}
+
+- (void)scheduleLivenessProbeOnQueueForGeneration:(uint64_t)gen {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kFMALivenessProbeIntervalSeconds * NSEC_PER_SEC)), self.streamQueue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.shouldRun || strongSelf.streamGeneration != gen) return;
+        [strongSelf runLivenessProbeOnQueueForGeneration:gen retry:NO];
+    });
+}
+
+- (void)runLivenessProbeOnQueueForGeneration:(uint64_t)gen retry:(BOOL)retry {
+    uint64_t receivedBeforeProbe = self.receivedEventCount;
+    // A healthy stream must deliver the daemon's own line back to it: the daemon's process is
+    // part of the stream filter. Two probes in a row with nothing delivered mean the stream has
+    // gone silent without an invalidation callback, so rebuild it.
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "FindMyAlert liveness probe");
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kFMALivenessCheckDelaySeconds * NSEC_PER_SEC)), self.streamQueue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.shouldRun || strongSelf.streamGeneration != gen) return;
+        if (strongSelf.receivedEventCount > receivedBeforeProbe) {
+            [strongSelf scheduleLivenessProbeOnQueueForGeneration:gen];
+            return;
+        }
+        if (!retry) {
+            [strongSelf runLivenessProbeOnQueueForGeneration:gen retry:YES];
+            return;
+        }
+        [strongSelf teardownStreamOnQueueNotify:NO];
+        [strongSelf scheduleReconnectOnQueueWithError:@"实时日志流连续两次探测未收到事件，正在重建日志流"];
+    });
 }
 
 @end
