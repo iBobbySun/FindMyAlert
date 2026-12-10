@@ -189,7 +189,18 @@ struct DashboardView: View {
         if !controller.isRunning {
             return "点击下方按钮启动独立 Root 守护进程监听 Find My 日志"
         }
-        let streamText = (controller.snapshot?.streamActive == true) ? "日志流正常" : "日志流连接中"
+        let streamState = controller.snapshot?.streamState
+        let streamText: String
+        if streamState == "receiving" {
+            streamText = "日志流正常"
+        } else if streamState == "error" {
+            streamText = "日志流异常"
+        } else if streamState == "connecting" {
+            streamText = "日志流连接中"
+        } else {
+            // Snapshots from older daemons only carry the boolean.
+            streamText = (controller.snapshot?.streamActive == true) ? "日志流正常" : "日志流连接中"
+        }
         var extra = ""
         if let dropped = controller.snapshot?.droppedEvents, dropped > 0 {
             extra = " · 丢事件 \(dropped)"

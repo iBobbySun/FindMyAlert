@@ -31,8 +31,31 @@ static NSString *FMAISODateString(NSDate *date) {
     return [iso stringFromDate:date ?: [NSDate date]];
 }
 
-static void FMAEnsureFileWorldWritable(NSString *path) {
-    chmod(path.UTF8String, 0666);
+static void FMAEnsureFileAppReadable(NSString *path) {
+    chmod(path.UTF8String, 0644);
+}
+
+static void FMAAppendData(NSString *path, NSData *data) {
+    if (data.length == 0) return;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:path]) {
+        [fm createFileAtPath:path contents:data attributes:nil];
+        FMAEnsureFileAppReadable(path);
+        return;
+    }
+
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) return;
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:data];
+    } @catch (NSException *ex) {
+        // Best-effort log/event persistence; never crash daemon on write failure
+    } @finally {
+        [fh closeFile];
+    }
+    FMAEnsureFileAppReadable(path);
 }
 
 static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
@@ -42,44 +65,41 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
 
     NSMutableData *line = [jsonData mutableCopy];
     [line appendBytes:"\n" length:1];
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:path]) {
-        [fm createFileAtPath:path contents:line attributes:nil];
-        FMAEnsureFileWorldWritable(path);
-        return;
-    }
-
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) return;
-    @try {
-        [fh seekToEndOfFile];
-        [fh writeData:line];
-    } @catch (NSException *ex) {
-        // Best-effort log/event persistence; never crash daemon on write failure
-    } @finally {
-        [fh closeFile];
-    }
-    FMAEnsureFileWorldWritable(path);
+    FMAAppendData(path, line);
 }
 
-static void FMATrimJSONLinesFile(NSString *path, NSUInteger triggerCount, NSUInteger keepCount) {
-    NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    if (!content) return;
-    NSArray<NSString *> *lines = [content componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSMutableArray<NSString *> *nonEmpty = [NSMutableArray array];
-    for (NSString *line in lines) {
-        if (line.length > 0) {
-            [nonEmpty addObject:line];
-        }
-    }
-    if (nonEmpty.count <= triggerCount) return;
+// Raw log lines are buffered and written in batches. The file is diagnostics only, and the old
+// per-line open / seek / write / chmod cost far more than serializing the line itself.
+static NSMutableArray<NSData *> *gFMARawLogBuffer = nil; // guarded by @synchronized([FMANotifier class])
+static NSDate *gFMARawLogFlushTime = nil;
+static const NSUInteger kFMARawLogFlushBatchSize = 32;
+static const NSTimeInterval kFMARawLogFlushIntervalSeconds = 5.0;
 
-    NSRange keepRange = NSMakeRange(nonEmpty.count - keepCount, keepCount);
-    NSArray<NSString *> *kept = [nonEmpty subarrayWithRange:keepRange];
-    NSString *outStr = [[kept componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
-    [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    FMAEnsureFileWorldWritable(path);
+// Trimming is size based so the common heartbeat path costs one stat instead of reading and
+// splitting the whole file. The kept tail starts at a line boundary so the app never sees half
+// a JSON line.
+static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxBytes, NSUInteger keepBytes) {
+    struct stat st;
+    if (stat(path.UTF8String, &st) != 0) return;
+    if ((unsigned long long)st.st_size <= maxBytes) return;
+
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data || data.length <= maxBytes || data.length <= keepBytes) return;
+
+    NSData *tail = [data subdataWithRange:NSMakeRange(data.length - keepBytes, keepBytes)];
+    const uint8_t *bytes = (const uint8_t *)tail.bytes;
+    NSUInteger skip = 0;
+    while (skip < tail.length && bytes[skip] != '\n') {
+        skip += 1;
+    }
+    if (skip < tail.length) {
+        skip += 1;
+    } else {
+        skip = 0;
+    }
+    NSData *kept = [tail subdataWithRange:NSMakeRange(skip, tail.length - skip)];
+    [kept writeToFile:path atomically:YES];
+    FMAEnsureFileAppReadable(path);
 }
 
 @implementation FMANotifier
@@ -91,21 +111,13 @@ static void FMATrimJSONLinesFile(NSString *path, NSUInteger triggerCount, NSUInt
     CFNotificationCenterPostNotification(center, (__bridge CFStringRef)name, NULL, NULL, true);
 }
 
-typedef CFTypeRef (*FMACFUserNotificationCreateFn)(
-    CFAllocatorRef allocator,
-    CFTimeInterval timeout,
-    CFOptionFlags flags,
-    SInt32 *error,
-    CFDictionaryRef dictionary);
-
 + (void)showSystemAlertFallbackTitle:(NSString *)title body:(NSString *)body {
-    static FMACFUserNotificationCreateFn createFn = NULL;
     static FMACFUserNotificationDisplayAlertFn alertFn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        createFn = (FMACFUserNotificationCreateFn)dlsym(RTLD_DEFAULT, "CFUserNotificationCreate");
         alertFn = (FMACFUserNotificationDisplayAlertFn)dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayAlert");
     });
+    if (!alertFn) return;
 
     NSString *header = title ?: @"";
     NSString *message = body ?: @"";
@@ -113,24 +125,9 @@ typedef CFTypeRef (*FMACFUserNotificationCreateFn)(
         message = @"新消息";
     }
 
-    if (createFn) {
-        NSMutableDictionary *dict = [NSMutableDictionary dictionary];
-        if (header.length > 0) {
-            dict[@"AlertHeader"] = header;
-        }
-        if (message.length > 0) {
-            dict[@"AlertMessage"] = message;
-        }
-        dict[@"DefaultButtonTitle"] = @"知道了";
-        SInt32 err = 0;
-        CFTypeRef notif = createFn(kCFAllocatorDefault, 30.0, 0, &err, (__bridge CFDictionaryRef)dict);
-        if (notif) {
-            CFRelease(notif);
-            return;
-        }
-    }
-
-    if (!alertFn) return;
+    // CFUserNotificationCreate only builds the object; unless a run loop source or
+    // CFUserNotificationDisplayAlert drives it, nothing is shown. DisplayAlert blocks until the
+    // alert is answered or the timeout elapses, so it runs off the daemon queues.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         CFOptionFlags flags = 0;
         alertFn(30.0,
@@ -265,15 +262,53 @@ typedef CFTypeRef (*FMACFUserNotificationCreateFn)(
         @"category": category ?: @"",
         @"message": trimmedMsg
     };
-    FMAAppendJSONLine(kFMARawLogsPath, record);
+
+    NSError *err = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:record options:0 error:&err];
+    if (err || !jsonData) return;
+    NSMutableData *line = [jsonData mutableCopy];
+    [line appendBytes:"\n" length:1];
+
+    BOOL flushNow = NO;
+    @synchronized (self) {
+        if (!gFMARawLogBuffer) {
+            gFMARawLogBuffer = [NSMutableArray array];
+        }
+        [gFMARawLogBuffer addObject:line];
+        flushNow = (gFMARawLogBuffer.count >= kFMARawLogFlushBatchSize) ||
+                   (gFMARawLogFlushTime == nil) ||
+                   ([[NSDate date] timeIntervalSinceDate:gFMARawLogFlushTime] >= kFMARawLogFlushIntervalSeconds);
+    }
+    if (flushNow) {
+        [self flushRawLogs];
+    }
+}
+
++ (void)flushRawLogs {
+    NSArray<NSData *> *pending = nil;
+    @synchronized (self) {
+        if (gFMARawLogBuffer.count > 0) {
+            pending = gFMARawLogBuffer;
+            gFMARawLogBuffer = [NSMutableArray array];
+        }
+        gFMARawLogFlushTime = [NSDate date];
+    }
+    if (pending.count == 0) return;
+
+    NSMutableData *data = [NSMutableData data];
+    for (NSData *line in pending) {
+        [data appendData:line];
+    }
+    FMAAppendData(kFMARawLogsPath, data);
 }
 
 + (void)trimRawLogsIfNeeded {
-    FMATrimJSONLinesFile(kFMARawLogsPath, 220, 200);
+    [self flushRawLogs];
+    FMATrimJSONLinesFileBySize(kFMARawLogsPath, 128 * 1024, 64 * 1024);
 }
 
 + (void)trimEventsIfNeeded {
-    FMATrimJSONLinesFile(kFMAEventsPath, 550, 500);
+    FMATrimJSONLinesFileBySize(kFMAEventsPath, 1024 * 1024, 512 * 1024);
 }
 
 + (void)trimDaemonLogIfNeeded {
@@ -288,7 +323,7 @@ typedef CFTypeRef (*FMACFUserNotificationCreateFn)(
     if (!data || data.length <= (NSUInteger)kMaxBytes) return;
     NSData *tail = [data subdataWithRange:NSMakeRange(data.length - kKeepBytes, kKeepBytes)];
     [tail writeToFile:logPath atomically:YES];
-    FMAEnsureFileWorldWritable(logPath);
+    chmod(logPath.UTF8String, 0600);
 }
 
 @end

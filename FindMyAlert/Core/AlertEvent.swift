@@ -123,6 +123,11 @@ struct DaemonSnapshot: Codable, Equatable {
     let startedAt: String
     let updatedAt: String
     let streamActive: Bool
+    /// connecting / receiving / error. Optional so snapshots written by older daemons still decode.
+    let streamState: String?
+    /// Calibration capture progress; optional for snapshots from older daemons.
+    let captureActive: Bool?
+    let captureLines: Int?
     let eventsProcessed: UInt64
     let alertsTriggered: UInt64
     let droppedEvents: UInt64?

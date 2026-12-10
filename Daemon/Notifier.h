@@ -24,6 +24,10 @@ NS_ASSUME_NONNULL_BEGIN
                     message:(nullable NSString *)message
                   timestamp:(nullable NSDate *)timestamp;
 
+/// Writes buffered raw log lines to disk. Called by the periodic maintenance, before trimming,
+/// and on shutdown.
++ (void)flushRawLogs;
+
 + (void)trimRawLogsIfNeeded;
 + (void)trimEventsIfNeeded;
 + (void)trimDaemonLogIfNeeded;

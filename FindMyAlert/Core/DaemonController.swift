@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 
 final class DaemonController: ObservableObject {
     static let shared = DaemonController()
@@ -18,6 +19,11 @@ final class DaemonController: ObservableObject {
     private var pollTimer: Timer?
     private var observerRegistered = false
     private var cancellables = Set<AnyCancellable>()
+    /// File signatures (size + mtime) of the records last decoded; an unchanged file is not
+    /// parsed again on the next poll tick.
+    private var eventsSignature = ""
+    private var rawSignature = ""
+    private let pollInterval: TimeInterval = 5.0
 
     private var rootHelperPath: String {
         Bundle.main.url(forAuxiliaryExecutable: "FindMyAlertRootHelper")?.path
@@ -64,13 +70,48 @@ final class DaemonController: ObservableObject {
 
     func startPolling() {
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
             self?.refreshStatusAndLogs()
+        }
+    }
+
+    /// The timer only matters while the app is on screen; it is paused when the app goes to the
+    /// background and restarted by `resumePolling`.
+    func pausePolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    func resumePolling() {
+        if pollTimer == nil {
+            startPolling()
         }
     }
 
     func saveConfig() {
         config.save(notifyDaemon: true)
+    }
+
+    /// Starts a bounded calibration capture: the daemon records every delivered log line of the
+    /// watched processes together with the engine's verdict until the deadline or line limit.
+    func startCapture(minutes: Double = 10) {
+        config.captureUntil = Date().timeIntervalSince1970 + minutes * 60
+        saveConfig()
+        refreshAfterConfigChange()
+    }
+
+    func stopCapture() {
+        config.captureUntil = 0
+        saveConfig()
+        refreshAfterConfigChange()
+    }
+
+    private func refreshAfterConfigChange() {
+        // The daemon applies the new config from the Darwin notification; re-read its status
+        // shortly afterwards so captureActive / captureLines reflect the change.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.refreshStatusAndLogs()
+        }
     }
 
     func refreshAll() {
@@ -82,6 +123,8 @@ final class DaemonController: ObservableObject {
         workQueue.async {
             let loadedEvents = AlertEvent.loadAll()
             let loadedRaw = RawLogEntry.loadRecent()
+            self.eventsSignature = Self.fileSignature(FMAPaths.eventsPath)
+            self.rawSignature = Self.fileSignature(FMAPaths.rawLogsPath)
             DispatchQueue.main.async {
                 self.events = loadedEvents
                 self.rawLogs = loadedRaw
@@ -92,35 +135,50 @@ final class DaemonController: ObservableObject {
 
     func refreshStatusAndLogs() {
         workQueue.async {
-            var outStr: NSString?
-            let rc = fmaSpawnRoot(self.rootHelperPath, ["status"], &outStr, nil)
-            let loadedEvents = AlertEvent.loadAll()
-            let loadedRaw = RawLogEntry.loadRecent()
+            // The status file is app-readable, so polling no longer spawns the root helper; the
+            // helper is only used for actions now.
+            let snapshot = Self.readStatusSnapshot()
+            let running = Self.isDaemonRunning(snapshot: snapshot)
 
-            var running = false
-            var pid = 0
-            var snap: DaemonSnapshot? = nil
-
-            if rc == 0, let jsonStr = outStr as String?, let data = jsonStr.data(using: .utf8),
-               let resp = try? JSONDecoder().decode(DaemonStatusResponse.self, from: data) {
-                running = resp.running
-                pid = resp.pid
-                snap = resp.snapshot
-            } else {
-                // Fallback direct snapshot read if helper not yet reachable (e.g. simulator)
-                if let snapData = try? Data(contentsOf: URL(fileURLWithPath: FMAPaths.daemonStatusPath)) {
-                    snap = try? JSONDecoder().decode(DaemonSnapshot.self, from: snapData)
-                }
-            }
+            let eventsSignature = Self.fileSignature(FMAPaths.eventsPath)
+            let rawSignature = Self.fileSignature(FMAPaths.rawLogsPath)
+            let eventsChanged = eventsSignature != self.eventsSignature
+            let rawChanged = rawSignature != self.rawSignature
+            let loadedEvents = eventsChanged ? AlertEvent.loadAll() : nil
+            let loadedRaw = rawChanged ? RawLogEntry.loadRecent() : nil
+            if eventsChanged { self.eventsSignature = eventsSignature }
+            if rawChanged { self.rawSignature = rawSignature }
 
             DispatchQueue.main.async {
                 self.isRunning = running
-                self.daemonPid = pid
-                self.snapshot = snap
-                self.events = loadedEvents
-                self.rawLogs = loadedRaw
+                self.daemonPid = running ? (snapshot?.pid ?? 0) : 0
+                self.snapshot = snapshot
+                if let events = loadedEvents { self.events = events }
+                if let raw = loadedRaw { self.rawLogs = raw }
             }
         }
+    }
+
+    private static func readStatusSnapshot() -> DaemonSnapshot? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: FMAPaths.daemonStatusPath)) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(DaemonSnapshot.self, from: data)
+    }
+
+    private static func isDaemonRunning(snapshot: DaemonSnapshot?) -> Bool {
+        guard let pid = snapshot?.pid, pid > 1 else { return false }
+        if kill(pid_t(pid), 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    private static func fileSignature(_ path: String) -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
+            return "missing"
+        }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(size):\(mtime)"
     }
 
     func startDaemon() {

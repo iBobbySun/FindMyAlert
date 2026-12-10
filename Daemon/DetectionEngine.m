@@ -1,10 +1,12 @@
 #import "DetectionEngine.h"
+#import <math.h>
 #import <os/log.h>
 
 NSString * const kFMAStateDir = @"/var/mobile/Library/Preferences/FindMyAlert";
 NSString * const kFMAConfigPath = @"/var/mobile/Library/Preferences/FindMyAlert/config.json";
 NSString * const kFMAEventsPath = @"/var/mobile/Library/Preferences/FindMyAlert/events.jsonl";
 NSString * const kFMARawLogsPath = @"/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl";
+NSString * const kFMACapturePath = @"/var/mobile/Library/Preferences/FindMyAlert/capture.jsonl";
 NSString * const kFMADaemonPidPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.pid";
 NSString * const kFMADaemonStatusPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json";
 
@@ -20,6 +22,9 @@ NSString * const kFMATrackTypeGeneric = @"findMyGeneric";
 static const NSTimeInterval kFMASelfOpenWindowSeconds = 12.0;
 static const NSTimeInterval kFMAPushCorrelationWindowSeconds = 15.0;
 static const NSTimeInterval kFMALocationCorrelationWindowSeconds = 10.0;
+// Cross-process log delivery can reorder a push line and the activity it caused. Only a nearly
+// simultaneous pair may be correlated in either direction; anything older is unrelated.
+static const NSTimeInterval kFMAOutOfOrderToleranceSeconds = 2.0;
 
 static NSString *FMAStringOrDefault(id val, NSString *fallback) {
     if ([val isKindOfClass:[NSString class]]) {
@@ -49,6 +54,12 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     return fallback;
 }
 
+static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolerance) {
+    if (time == nil || reference == nil) return NO;
+    NSTimeInterval delta = [time timeIntervalSinceReferenceDate] - [reference timeIntervalSinceReferenceDate];
+    return fabs(delta) <= tolerance;
+}
+
 @implementation FMAConfig
 
 + (instancetype)defaultConfig {
@@ -66,6 +77,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     cfg.systemAlertFallback = NO;
     cfg.sensitivity = FMASensitivityBalanced;
     cfg.cooldownSeconds = 30.0;
+    cfg.captureUntil = 0;
     cfg.ignoreSelfFindMy = YES;
     cfg.includeDebugLogs = NO;
     cfg.extraKeywords = @[];
@@ -98,6 +110,9 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     NSTimeInterval cd = FMADoubleOrDefault(dict[@"cooldownSeconds"], cfg.cooldownSeconds);
     if (cd < 0) cd = 0;
     cfg.cooldownSeconds = cd;
+
+    NSTimeInterval captureUntil = FMADoubleOrDefault(dict[@"captureUntil"], 0);
+    cfg.captureUntil = captureUntil > 0 ? captureUntil : 0;
 
     cfg.ignoreSelfFindMy = FMABoolOrDefault(dict[@"ignoreSelfFindMy"], cfg.ignoreSelfFindMy);
     cfg.includeDebugLogs = FMABoolOrDefault(dict[@"includeDebugLogs"], cfg.includeDebugLogs);
@@ -161,6 +176,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         @"systemAlertFallback": @(self.systemAlertFallback),
         @"sensitivity": @(self.sensitivity),
         @"cooldownSeconds": @(self.cooldownSeconds),
+        @"captureUntil": @(self.captureUntil),
         @"ignoreSelfFindMy": @(self.ignoreSelfFindMy),
         @"includeDebugLogs": @(self.includeDebugLogs),
         @"extraKeywords": self.extraKeywords ?: @[]
@@ -173,6 +189,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 @end
 
 @interface FMADetectionEngine ()
+@property (nonatomic, copy, readwrite) NSString *lastDropReason;
 @property (nonatomic, strong, nullable) NSDate *lastSelfFindMyOpenTime;
 @property (nonatomic, strong, nullable) NSDate *lastPushTime;
 @property (nonatomic, copy, nullable) NSString *lastPushType;
@@ -234,7 +251,11 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
                                                    category:(nullable NSString *)category
                                                     message:(nullable NSString *)message
                                                   timestamp:(nullable NSDate *)timestamp {
-    if (process.length == 0) return nil;
+    self.lastDropReason = @"";
+    if (process.length == 0) {
+        self.lastDropReason = @"invalid-process";
+        return nil;
+    }
     NSDate *now = timestamp ?: [NSDate date];
     NSString *procLower = process.lowercaseString;
     NSString *subLower = (subsystem ?: @"").lowercaseString;
@@ -254,6 +275,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         if (hasPositiveLifecycle && !hasNegativeLifecycle) {
             self.lastSelfFindMyOpenTime = now;
         }
+        self.lastDropReason = @"self-open-marker";
         return nil;
     }
     if (([procLower isEqualToString:@"springboard"] || [procLower isEqualToString:@"runningboardd"]) &&
@@ -261,6 +283,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         !hasNegativeLifecycle &&
         hasPositiveLifecycle) {
         self.lastSelfFindMyOpenTime = now;
+        self.lastDropReason = @"self-open-marker";
         return nil;
     }
 
@@ -272,6 +295,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     BOOL isLocationd = [procLower isEqualToString:@"locationd"];
 
     if (!isFindMyDaemon && !isApsd && !isLocationd) {
+        self.lastDropReason = @"unwatched-process";
         return nil;
     }
 
@@ -328,6 +352,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     }
 
     if (isNoisyRoutine) {
+        self.lastDropReason = @"noise";
         return nil;
     }
 
@@ -343,6 +368,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
          [msgLower containsString:@"checking for a handler"] ||
          [msgLower containsString:@"found delegate with matching topic"]);
     if (isApsHandlingNoise) {
+        self.lastDropReason = @"aps-noise";
         return nil;
     }
 
@@ -443,7 +469,9 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     } else if ([procLower isEqualToString:@"fmfd"] || [procLower isEqualToString:@"findmylocateagent"]) {
         if (!isPushOnlyLog) {
             eventTrackType = kFMATrackTypeFriends;
-            NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"startupdatinglocation", @"refresh", @"push", @"command"];
+            // Only location activity counts as a moderate signal: refresh / push / command
+            // describe message bookkeeping and fired on nearly every fmfd line.
+            NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"startupdatinglocation"];
             BOOL hasRecentLocalClientSession = (self.lastFMFLocalClientSessionTime != nil &&
                                                 [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] >= 0 &&
                                                 [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] <= 3.0);
@@ -483,12 +511,14 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
             rawOnly.isRelevantRawLog = YES;
             rawOnly.trackType = kFMATrackTypeGeneric;
             rawOnly.confidence = @"raw";
+            rawOnly.verdict = isPushOnlyLog ? @"push-evidence" : @"no-hit";
             rawOnly.process = process;
             rawOnly.summary = @"";
             rawOnly.matchedLines = @[formattedLine];
             rawOnly.timestamp = now;
             return rawOnly;
         }
+        self.lastDropReason = @"irrelevant";
         return nil;
     }
 
@@ -518,26 +548,34 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     BOOL shouldTrigger = NO;
     NSString *confidence = @"medium";
+    NSString *suppressionReason = nil;
     NSMutableArray<NSString *> *matched = [NSMutableArray array];
 
     switch (self.config.sensitivity) {
         case FMASensitivityStrict: {
-            if ((hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) || secureStartCorrelated) {
-                shouldTrigger = YES;
-                confidence = @"high";
-            } else if (hitSignalA && (hasRecentModerateB || hasRecentC)) {
+            // Strict only trusts explicit commands: strong locate evidence that follows a
+            // same-type push, or the Secure Locations command-push chain. Ordinary activity is
+            // not enough here.
+            if (secureStartCorrelated || (hasRecentPush && hitSignalBStrong)) {
                 shouldTrigger = YES;
                 confidence = @"high";
             }
             break;
         }
         case FMASensitivityBalanced: {
-            if ((hasRecentPush && (hitSignalBStrong || hitSignalBModerate || hitSignalC)) || secureStartCorrelated) {
+            if (secureStartCorrelated || (hasRecentPush && hitSignalBStrong)) {
                 shouldTrigger = YES;
                 confidence = @"high";
-            } else if (hitSignalA && (hasRecentModerateB || hasRecentC)) {
+            } else if (hasRecentPush && (hitSignalBModerate || hitSignalC)) {
+                // Push + ordinary activity is real evidence, but not command-level evidence.
                 shouldTrigger = YES;
-                confidence = @"high";
+                confidence = @"medium";
+            } else if (hitSignalA && (FMATimeIsNear(self.lastModerateSignalTime, now, kFMAOutOfOrderToleranceSeconds) ||
+                                      FMATimeIsNear(self.lastLocationdSignalTime, now, kFMAOutOfOrderToleranceSeconds))) {
+                // The push line was delivered after the activity it caused; only a nearly
+                // simultaneous pair counts, anything older is unrelated to this push.
+                shouldTrigger = YES;
+                confidence = @"medium";
             } else if (hitSignalBStrong && (!hitSecureLocationsStart || hasRecentPush)) {
                 shouldTrigger = YES;
                 confidence = @"high";
@@ -565,6 +603,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
             NSTimeInterval sinceSelf = [now timeIntervalSinceDate:self.lastSelfFindMyOpenTime];
             if (sinceSelf >= 0 && sinceSelf <= kFMASelfOpenWindowSeconds) {
                 shouldTrigger = NO;
+                suppressionReason = @"suppressed-self-open";
             }
         }
     }
@@ -576,11 +615,12 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
             NSTimeInterval elapsed = [now timeIntervalSinceDate:lastAlert];
             if (elapsed >= 0 && elapsed < self.config.cooldownSeconds) {
                 shouldTrigger = NO;
+                suppressionReason = @"suppressed-cooldown";
             }
         }
     }
 
-    if (isSecureLocationsEvent &&
+    if (self.config.includeDebugLogs && isSecureLocationsEvent &&
         ([msgLower containsString:@"startlocationmonitoring"] ||
          [msgLower containsString:@"received location command push"])) {
         long long selfMs = self.lastSelfFindMyOpenTime
@@ -617,6 +657,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     result.isRelevantRawLog = relevantRaw;
     result.trackType = eventTrackType;
     result.confidence = confidence;
+    result.verdict = shouldTrigger ? @"triggered" : (suppressionReason ?: @"no-trigger");
     result.process = process;
     result.summary = summary;
     result.matchedLines = matched;

@@ -10,8 +10,23 @@ typedef void (^FMALogEventCallback)(NSString *process,
 
 typedef void (^FMAStreamStatusCallback)(BOOL active, NSString * _Nullable errorMessage);
 
+/// Called for every event delivered for a watched process, before the relevance filter, with
+/// whether the filter will pass it. Used by the calibration capture. Not called for the daemon's
+/// own process lines.
+typedef void (^FMARawLogEventCallback)(NSString *process,
+                                       NSString * _Nullable subsystem,
+                                       NSString * _Nullable category,
+                                       NSString * _Nullable message,
+                                       NSDate * _Nullable timestamp,
+                                       BOOL relevant);
+
 @interface FMALiveLogStream : NSObject
 
+/// Optional: receives every delivered event of a watched process (see FMARawLogEventCallback).
+@property (nonatomic, copy, nullable) FMARawLogEventCallback rawEventCallback;
+
+/// YES once the current stream has delivered at least one event. A stream that activated but
+/// never delivers anything is not considered active.
 @property (nonatomic, assign, readonly) BOOL isActive;
 /// Number of events received through the live stream since it was (re)started.
 @property (nonatomic, assign, readonly) uint64_t receivedEventCount;
@@ -25,6 +40,12 @@ typedef void (^FMAStreamStatusCallback)(BOOL active, NSString * _Nullable errorM
 - (void)start;
 - (void)stop;
 - (void)restartWithIncludeDebugLogs:(BOOL)includeDebugLogs;
+
+/// Stream-level relevance filter: whether an event from `process` whose composed message is
+/// `message` should reach the daemon. The per-process message conditions live here instead of
+/// in the stream predicate, because diagnosticd's server-side filter cannot match message text.
+/// Exposed for unit tests.
++ (BOOL)isRelevantEventProcess:(NSString *)process message:(nullable NSString *)message;
 
 @end
 

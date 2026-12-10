@@ -344,9 +344,9 @@ static void testCrossTypePushDoesNotCorrelate(void) {
     FMADetectionResult *localRefresh = [engine processLogEventWithProcess:@"fmfd"
                                                                subsystem:@"com.apple.icloud.fmfd"
                                                                 category:@"_"
-                                                                 message:@"FMFRefreshCommand created [0x102d59ca0]"
+                                                                 message:@"Location updates received."
                                                                timestamp:[t0 dateByAddingTimeInterval:3.0]];
-    assertTrue(localRefresh != nil && !localRefresh.triggered, "Device push does not correlate with a friends refresh");
+    assertTrue(localRefresh != nil && !localRefresh.triggered, "Device push does not correlate with a friends location activity");
 
     // An fmfd push followed by an fmfd refresh is a real remote contact lookup.
     FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
@@ -358,9 +358,9 @@ static void testCrossTypePushDoesNotCorrelate(void) {
     FMADetectionResult *remote = [engine2 processLogEventWithProcess:@"fmfd"
                                                            subsystem:@"com.apple.icloud.fmfd"
                                                             category:@"_"
-                                                             message:@"FMFRefreshCommand created [0x102f583f0]"
+                                                             message:@"Location updates received."
                                                            timestamp:[t0 dateByAddingTimeInterval:3.0]];
-    assertTrue(remote != nil && remote.triggered, "Friends push correlates with a friends refresh");
+    assertTrue(remote != nil && remote.triggered, "Friends push correlates with a friends location activity");
     assertTrue([remote.trackType isEqualToString:kFMATrackTypeFriends], "Cross-type correlation keeps friends classification");
 }
 
@@ -384,9 +384,9 @@ static void testLocalFindMyClientRefreshDoesNotTrigger(void) {
     FMADetectionResult *refresh = [engine processLogEventWithProcess:@"fmfd"
                                                            subsystem:@"com.apple.icloud.fmfd"
                                                             category:@"_"
-                                                             message:@"FMFRefreshCommand created [0x102d59ca0]"
+                                                             message:@"Location updates received."
                                                            timestamp:[t0 dateByAddingTimeInterval:3.01]];
-    assertTrue(refresh != nil && !refresh.triggered, "Local FindMy client refresh is ignored even after an fmfd push");
+    assertTrue(refresh != nil && !refresh.triggered, "Local FindMy client activity is ignored even after an fmfd push");
 }
 
 static void testSecureLocationsContactClassification(void) {
@@ -699,6 +699,198 @@ static void testDeviceModerateAndDefaultsLogsDoNotTrigger(void) {
     assertTrue(defaults == nil, "findmydeviced defaults log is ignored");
 }
 
+static void testPushActivityOrdering(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700022000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 0;
+
+    // Activity 8 seconds before the push cannot have been caused by it.
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine processLogEventWithProcess:@"fmfd"
+                             subsystem:@"com.apple.icloud.fmfd"
+                              category:@"_"
+                               message:@"Location updates received."
+                             timestamp:t0];
+    FMADetectionResult *late = [engine processLogEventWithProcess:@"apsd"
+                                                        subsystem:@"com.apple.apsd"
+                                                         category:@"push"
+                                                          message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+                                                        timestamp:[t0 dateByAddingTimeInterval:8.0]];
+    assertTrue(late != nil && !late.triggered, "Balanced: activity 8s before the push does not trigger");
+
+    // Activity that follows the push is still correlated, at medium confidence.
+    FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine2 processLogEventWithProcess:@"apsd"
+                              subsystem:@"com.apple.apsd"
+                               category:@"push"
+                                message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+                              timestamp:t0];
+    FMADetectionResult *after = [engine2 processLogEventWithProcess:@"fmfd"
+                                                          subsystem:@"com.apple.icloud.fmfd"
+                                                           category:@"_"
+                                                            message:@"Location updates received."
+                                                          timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(after != nil && after.triggered, "Balanced: activity after the push triggers");
+    assertTrue([after.confidence isEqualToString:@"medium"], "Balanced: push + ordinary activity is medium confidence");
+
+    // Log delivery can reorder the pair; a nearly simultaneous activity still counts.
+    FMADetectionEngine *engine3 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine3 processLogEventWithProcess:@"fmfd"
+                              subsystem:@"com.apple.icloud.fmfd"
+                               category:@"_"
+                                message:@"Location updates received."
+                              timestamp:t0];
+    FMADetectionResult *near = [engine3 processLogEventWithProcess:@"apsd"
+                                                         subsystem:@"com.apple.apsd"
+                                                          category:@"push"
+                                                           message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+                                                         timestamp:[t0 dateByAddingTimeInterval:1.5]];
+    assertTrue(near != nil && near.triggered, "Balanced: activity within the reorder tolerance still correlates");
+
+    // Strict does not correlate a push with prior activity at all.
+    FMAConfig *strictCfg = [FMAConfig defaultConfig];
+    strictCfg.sensitivity = FMASensitivityStrict;
+    strictCfg.cooldownSeconds = 0;
+    FMADetectionEngine *strictEngine = [[FMADetectionEngine alloc] initWithConfig:strictCfg];
+    [strictEngine processLogEventWithProcess:@"fmfd"
+                                  subsystem:@"com.apple.icloud.fmfd"
+                                   category:@"_"
+                                    message:@"Location updates received."
+                                  timestamp:t0];
+    FMADetectionResult *strictLate = [strictEngine processLogEventWithProcess:@"apsd"
+                                                                   subsystem:@"com.apple.apsd"
+                                                                    category:@"push"
+                                                                     message:@"Received incoming push for topic com.apple.mobileme.fmf3"
+                                                                   timestamp:[t0 dateByAddingTimeInterval:1.5]];
+    assertTrue(strictLate != nil && !strictLate.triggered, "Strict: nearby prior activity alone does not trigger");
+}
+
+static void testStrictRequiresExplicitCommands(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700023000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityStrict;
+    cfg.cooldownSeconds = 0;
+
+    // A push followed by ordinary fmfd activity is no longer enough for strict.
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine processLogEventWithProcess:@"fmfd"
+                             subsystem:@"com.apple.icloud.fmfd"
+                              category:@"_"
+                               message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                             timestamp:t0];
+    FMADetectionResult *moderateOnly = [engine processLogEventWithProcess:@"fmfd"
+                                                               subsystem:@"com.apple.icloud.fmfd"
+                                                                category:@"_"
+                                                                 message:@"Location updates received."
+                                                               timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(moderateOnly != nil && !moderateOnly.triggered, "Strict: push + ordinary activity does not trigger");
+
+    // A push followed by explicit command evidence still fires at high confidence.
+    FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine2 processLogEventWithProcess:@"fmfd"
+                              subsystem:@"com.apple.icloud.fmfd"
+                               category:@"_"
+                                message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                              timestamp:t0];
+    FMADetectionResult *command = [engine2 processLogEventWithProcess:@"fmfd"
+                                                           subsystem:@"com.apple.icloud.fmfd"
+                                                            category:@"_"
+                                                             message:@"Updating refresh command(offerLocation, contextApp:{})"
+                                                           timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(command != nil && command.triggered, "Strict: push + explicit command triggers");
+    assertTrue([command.confidence isEqualToString:@"high"], "Strict: explicit command is high confidence");
+
+    // Device locate commands keep working.
+    FMADetectionEngine *engine3 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine3 processLogEventWithProcess:@"apsd"
+                              subsystem:@"com.apple.apsd"
+                               category:@"push"
+                                message:@"Received incoming push for topic com.apple.icloud.fmip"
+                              timestamp:t0];
+    FMADetectionResult *device = [engine3 processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.icloud.findmydeviced"
+                                                           category:@"_"
+                                                            message:@"FMDCommandHandlerLocate locateCommand <token>"
+                                                          timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(device != nil && device.triggered, "Strict: device locate command after a push triggers");
+    assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice], "Strict: device locate keeps its classification");
+}
+
+static void testCaptureVerdicts(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700024000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 30;
+    cfg.ignoreSelfFindMy = YES;
+
+    // Noise and self-open markers report why they were dropped.
+    FMADetectionEngine *noiseEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *noise = [noiseEngine processLogEventWithProcess:@"findmydeviced"
+                                                              subsystem:@"com.apple.icloud.findmydeviced"
+                                                               category:@"daemon"
+                                                                message:@"Sending periodic heartbeat and battery check"
+                                                              timestamp:t0];
+    assertTrue(noise == nil && [noiseEngine.lastDropReason isEqualToString:@"noise"], "Noise drop reason is reported");
+
+    FMADetectionEngine *markerEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *marker = [markerEngine processLogEventWithProcess:@"FindMy"
+                                                               subsystem:@"com.apple.UIKit"
+                                                                category:@"AppLifecycle"
+                                                                 message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                                                               timestamp:t0];
+    assertTrue(marker == nil && [markerEngine.lastDropReason isEqualToString:@"self-open-marker"],
+               "Self-open marker drop reason is reported");
+
+    // A push receipt is labelled as push evidence.
+    FMADetectionEngine *pushEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *push = [pushEngine processLogEventWithProcess:@"fmfd"
+                                                            subsystem:@"com.apple.icloud.fmfd"
+                                                             category:@"_"
+                                                              message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                                                            timestamp:t0];
+    assertTrue(push != nil && [push.verdict isEqualToString:@"push-evidence"], "Push receipt is labelled push evidence");
+
+    // A moderate line without any push is a signal, but not a trigger.
+    FMADetectionEngine *modEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *moderate = [modEngine processLogEventWithProcess:@"fmfd"
+                                                               subsystem:@"com.apple.icloud.fmfd"
+                                                                category:@"_"
+                                                                 message:@"Location updates received."
+                                                               timestamp:t0];
+    assertTrue(moderate != nil && [moderate.verdict isEqualToString:@"no-trigger"], "Moderate line without a push is no-trigger");
+
+    // A trigger that the cooldown suppresses carries the suppression reason.
+    FMADetectionEngine *cooldownEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *first = [cooldownEngine processLogEventWithProcess:@"fmfd"
+                                                                subsystem:@"com.apple.icloud.fmfd"
+                                                                 category:@"_"
+                                                                  message:@"publishLocation requested"
+                                                                timestamp:t0];
+    assertTrue(first != nil && [first.verdict isEqualToString:@"triggered"], "Triggered event is labelled triggered");
+    FMADetectionResult *second = [cooldownEngine processLogEventWithProcess:@"fmfd"
+                                                                 subsystem:@"com.apple.icloud.fmfd"
+                                                                  category:@"_"
+                                                                   message:@"sendLocation requested"
+                                                                 timestamp:[t0 dateByAddingTimeInterval:5.0]];
+    assertTrue(second != nil && [second.verdict isEqualToString:@"suppressed-cooldown"], "Cooldown suppression is labelled");
+
+    // A trigger inside the self-open window carries the self-open reason.
+    FMADetectionEngine *selfEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [selfEngine processLogEventWithProcess:@"FindMy"
+                                 subsystem:@"com.apple.UIKit"
+                                  category:@"AppLifecycle"
+                                   message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                                 timestamp:t0];
+    FMADetectionResult *selfSuppressed = [selfEngine processLogEventWithProcess:@"fmfd"
+                                                                    subsystem:@"com.apple.icloud.fmfd"
+                                                                     category:@"_"
+                                                                      message:@"publishLocation requested"
+                                                                    timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(selfSuppressed != nil && [selfSuppressed.verdict isEqualToString:@"suppressed-self-open"],
+               "Self-open suppression is labelled");
+}
+
 static void testLegacyConfigTextMigration(void) {
     NSDictionary *legacy = @{
         @"deviceTitle": @"查找设备定位提醒",
@@ -740,6 +932,9 @@ int main(int argc, const char * argv[]) {
         testDeviceExtensionsCategoryIsIgnored();
         testDeviceLocateCommandAndInternalNoise();
         testDeviceModerateAndDefaultsLogsDoNotTrigger();
+        testPushActivityOrdering();
+        testStrictRequiresExplicitCommands();
+        testCaptureVerdicts();
         testLegacyConfigTextMigration();
         printf("ALL DETECTION ENGINE TESTS PASSED\n");
     }

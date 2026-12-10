@@ -28,18 +28,40 @@
 # 运行核心检测引擎单元测试
 clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Tests/DetectionEngineTests.m -o /tmp/DetectionEngineTests && /tmp/DetectionEngineTests
 
+# 运行日志流过滤规则单元测试
+clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/LiveLogStream.m Tests/LiveLogStreamFilterTests.m -o /tmp/LiveLogStreamFilterTests && /tmp/LiveLogStreamFilterTests
+
 # 构建签名并打包 .tipa
 bash Scripts/build_tipa.sh
 ```
 
-构建产物：`build/FindMyAlert_v1.0.11.tipa`
+构建产物：`build/FindMyAlert_v1.0.14.tipa`
 
 ## 真机安装与使用（iOS 15.4 Dopamine roothide）
 
-1. 将 `build/FindMyAlert_v1.0.11.tipa` 发送到手机，使用 **TrollStore** 安装。
+1. 将 `build/FindMyAlert_v1.0.14.tipa` 发送到手机，使用 **TrollStore** 安装。
 2. 首次打开 **find my**：
    - 允许通知权限（建议在「系统设置 → 通知 → find my」确认横幅、锁屏、声音、时效性通知均开启）。
 3. 在 **通知设置** 标签页定制你希望显示的通知标题/副标题/正文（支持快捷伪装模板），分别点击「发送 App 测试通知」与「由后台守护进程发送测试通知」确认弹窗正常。
 4. 在 **监控** 标签页点击「启动后台监控」；如需开机自启，点击「安装 LaunchDaemon 自启」。
    - **注意**：如需在 TrollStore 中卸载 App，请先在 **监控** 标签页点击「卸载开机自启」。
 5. 用另一台设备通过「查找」App 的「设备」或「联系人」定位本机进行实测；可在 **实时日志** 标签页查看命中的系统日志并调整灵敏度（`严格防误报` / `标准推荐` / `高灵敏度`）。
+
+## 实机日志捕获与回放（校准规则）
+
+判定规则需要按实机日志校准。**实时日志** 标签页的「实机日志捕获」可以记录一段限时的全量日志：
+
+1. 点「开始 10 分钟全量捕获」（最多 10 分钟或 20000 行；开始新捕获会覆盖上一次的文件）。
+2. 用另一台设备做一次设备定位和一次联系人定位；需要验证误报时，再打开本机「查找」App 浏览一下。
+3. 点「停止捕获」（或等它自动结束），点「分享捕获文件」把 `capture.jsonl` 导出。
+4. 在 Mac 上回放：
+
+```bash
+clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Daemon/LiveLogStream.m Tools/ReplayCapture.m -o /tmp/ReplayCapture
+```
+
+```bash
+/tmp/ReplayCapture capture.jsonl
+```
+
+输出里每一行是引擎对这条日志的处理结果：`triggered`、`suppressed-self-open`、`suppressed-cooldown`、`push-evidence`、`no-trigger`（命中信号但未达到报警条件）、`no-hit`（未命中信号）、`noise`、`aps-noise`、`self-open-marker`、`filtered`（被日志流过滤）。`captured` 列是抓取当时的处理结果，和新结果不同说明规则改动改变了判定。`--sensitivity strict|balanced|sensitive` 可以按指定档位回放，`--quiet` 只输出统计。`Tests/Fixtures/synthetic_capture.jsonl` 是一份格式示例。

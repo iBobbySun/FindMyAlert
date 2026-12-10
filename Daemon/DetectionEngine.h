@@ -6,6 +6,7 @@ FOUNDATION_EXPORT NSString * const kFMAStateDir;
 FOUNDATION_EXPORT NSString * const kFMAConfigPath;
 FOUNDATION_EXPORT NSString * const kFMAEventsPath;
 FOUNDATION_EXPORT NSString * const kFMARawLogsPath;
+FOUNDATION_EXPORT NSString * const kFMACapturePath;
 FOUNDATION_EXPORT NSString * const kFMADaemonPidPath;
 FOUNDATION_EXPORT NSString * const kFMADaemonStatusPath;
 
@@ -39,6 +40,8 @@ typedef NS_ENUM(NSInteger, FMASensitivity) {
 @property (nonatomic, assign) BOOL systemAlertFallback;
 @property (nonatomic, assign) FMASensitivity sensitivity;
 @property (nonatomic, assign) NSTimeInterval cooldownSeconds;
+/// Epoch seconds until which the daemon records a calibration capture; 0 when off.
+@property (nonatomic, assign) NSTimeInterval captureUntil;
 @property (nonatomic, assign) BOOL ignoreSelfFindMy;
 @property (nonatomic, assign) BOOL includeDebugLogs;
 @property (nonatomic, copy) NSArray<NSString *> *extraKeywords;
@@ -56,6 +59,9 @@ typedef NS_ENUM(NSInteger, FMASensitivity) {
 @property (nonatomic, assign) BOOL isRelevantRawLog;
 @property (nonatomic, copy) NSString *trackType;
 @property (nonatomic, copy) NSString *confidence;
+/// How this event was handled: triggered / suppressed-self-open / suppressed-cooldown /
+/// no-trigger / push-evidence / no-hit. Used by the calibration capture.
+@property (nonatomic, copy) NSString *verdict;
 @property (nonatomic, copy) NSString *process;
 @property (nonatomic, copy) NSString *summary;
 @property (nonatomic, copy) NSArray<NSString *> *matchedLines;
@@ -66,6 +72,9 @@ typedef NS_ENUM(NSInteger, FMASensitivity) {
 @interface FMADetectionEngine : NSObject
 
 @property (nonatomic, strong) FMAConfig *config;
+/// Why the last call returned nil (empty when it returned a result): noise / aps-noise /
+/// self-open-marker / unwatched-process / irrelevant / invalid-process. Used by the capture.
+@property (nonatomic, copy, readonly) NSString *lastDropReason;
 
 - (instancetype)initWithConfig:(FMAConfig *)config;
 

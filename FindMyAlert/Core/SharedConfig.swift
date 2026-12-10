@@ -5,6 +5,7 @@ enum FMAPaths {
     static let configPath = "/var/mobile/Library/Preferences/FindMyAlert/config.json"
     static let eventsPath = "/var/mobile/Library/Preferences/FindMyAlert/events.jsonl"
     static let rawLogsPath = "/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl"
+    static let capturePath = "/var/mobile/Library/Preferences/FindMyAlert/capture.jsonl"
     static let daemonPidPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.pid"
     static let daemonStatusPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json"
     static let daemonLogPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.log"
@@ -32,7 +33,7 @@ enum DetectionSensitivity: Int, Codable, CaseIterable, Identifiable {
 
     var description: String {
         switch self {
-        case .strict: return "需同时匹配 APNs 推送唤醒与定位进程活动，误报极低"
+        case .strict: return "需同时匹配 APNs 推送唤醒与明确的定位指令，误报极低"
         case .balanced: return "匹配推送链或强定位指令即报警，兼顾准确率与灵敏度"
         case .sensitive: return "捕获任一查找相关推送或定位调用即报警，适合调试"
         }
@@ -65,6 +66,8 @@ struct AlertConfig: Codable, Equatable {
     var ignoreSelfFindMy: Bool = true
     var includeDebugLogs: Bool = false
     var extraKeywords: [String] = []
+    /// Epoch seconds until which the daemon records a calibration capture; 0 when off.
+    var captureUntil: Double = 0
 
     init() {}
 
@@ -84,6 +87,7 @@ struct AlertConfig: Codable, Equatable {
         systemAlertFallback = try container.decodeIfPresent(Bool.self, forKey: .systemAlertFallback) ?? defaults.systemAlertFallback
         sensitivity = try container.decodeIfPresent(Int.self, forKey: .sensitivity) ?? defaults.sensitivity
         cooldownSeconds = try container.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? defaults.cooldownSeconds
+        captureUntil = try container.decodeIfPresent(Double.self, forKey: .captureUntil) ?? defaults.captureUntil
         ignoreSelfFindMy = try container.decodeIfPresent(Bool.self, forKey: .ignoreSelfFindMy) ?? defaults.ignoreSelfFindMy
         includeDebugLogs = try container.decodeIfPresent(Bool.self, forKey: .includeDebugLogs) ?? defaults.includeDebugLogs
         extraKeywords = try container.decodeIfPresent([String].self, forKey: .extraKeywords) ?? defaults.extraKeywords
@@ -127,9 +131,10 @@ struct AlertConfig: Codable, Equatable {
     static func ensureDirectory() {
         let fm = FileManager.default
         if !fm.fileExists(atPath: FMAPaths.stateDir) {
-            try? fm.createDirectory(atPath: FMAPaths.stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o777])
+            try? fm.createDirectory(atPath: FMAPaths.stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
-        chmod(FMAPaths.stateDir, 0o777)
+        // Only the app (mobile) and the root daemon need this directory.
+        chmod(FMAPaths.stateDir, 0o700)
     }
 
     static func load() -> AlertConfig {
@@ -179,7 +184,7 @@ struct AlertConfig: Codable, Equatable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(self) {
             try? data.write(to: URL(fileURLWithPath: FMAPaths.configPath), options: .atomic)
-            chmod(FMAPaths.configPath, 0o666)
+            chmod(FMAPaths.configPath, 0o600)
         }
         if notifyDaemon {
             fmaPostDarwinNotification(FMAPaths.darwinConfigChanged)
