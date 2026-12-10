@@ -33,10 +33,6 @@ static const NSTimeInterval kFMALocationCorrelationWindowSeconds = 10.0;
 // Cross-process log delivery can reorder a push line and the activity it caused. Only a nearly
 // simultaneous pair may be correlated in either direction; anything older is unrelated.
 static const NSTimeInterval kFMAOutOfOrderToleranceSeconds = 2.0;
-// A remote locate command is retried about once a minute while the requesting device keeps the
-// locate screen open. One session must produce one notification, so repeated remote-command
-// triggers of the same track type are deduplicated for longer than that retry cadence.
-static const NSTimeInterval kFMARemoteCommandDedupeSeconds = 180.0;
 
 static NSString *FMAStringOrDefault(id val, NSString *fallback) {
     if ([val isKindOfClass:[NSString class]]) {
@@ -198,11 +194,9 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
 @end
 
 @interface FMADetectionResult ()
-/// The cooldown and remote-dedupe values that were in place before this result was recorded, so
-/// a failed delivery can roll them back and let the next retried command notify.
+/// The cooldown value in place before this result was recorded, so a failed delivery can roll it
+/// back and let the next retried command notify.
 @property (nonatomic, strong, nullable) NSDate *previousAlertTime;
-@property (nonatomic, strong, nullable) NSDate *previousRemoteCommandAlertTime;
-@property (nonatomic, assign) BOOL remoteCommandEvidence;
 @end
 
 @implementation FMADetectionResult
@@ -226,7 +220,6 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
 @property (nonatomic, strong, nullable) NSDate *lastFMFLocalClientSessionTime;
 @property (nonatomic, strong, nullable) NSDate *lastSecureLocationsCommandTime;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lastAlertTimeByType;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lastRemoteCommandAlertTimeByType;
 @end
 
 @implementation FMADetectionEngine
@@ -236,7 +229,6 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     if (self) {
         _config = config ?: [FMAConfig defaultConfig];
         _lastAlertTimeByType = [NSMutableDictionary dictionary];
-        _lastRemoteCommandAlertTimeByType = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -696,19 +688,6 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
         }
     }
 
-    if (shouldTrigger && remoteCommandEvidence) {
-        // One locate session retries its command roughly every minute. Keep one alert for the
-        // retry burst; a different track type has its own dedupe bucket.
-        NSDate *lastRemoteAlert = self.lastRemoteCommandAlertTimeByType[eventTrackType];
-        if (lastRemoteAlert != nil) {
-            NSTimeInterval elapsed = [now timeIntervalSinceDate:lastRemoteAlert];
-            if (elapsed >= 0 && elapsed < kFMARemoteCommandDedupeSeconds) {
-                shouldTrigger = NO;
-                suppressionReason = @"suppressed-remote-dedupe";
-            }
-        }
-    }
-
     if (self.config.includeDebugLogs && isSecureLocationsEvent &&
         ([msgLower containsString:@"startlocationmonitoring"] ||
          [msgLower containsString:@"received location command push"])) {
@@ -731,14 +710,9 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     }
 
     NSDate *previousAlertTime = nil;
-    NSDate *previousRemoteCommandAlertTime = nil;
     if (shouldTrigger) {
         previousAlertTime = self.lastAlertTimeByType[eventTrackType];
-        previousRemoteCommandAlertTime = self.lastRemoteCommandAlertTimeByType[eventTrackType];
         self.lastAlertTimeByType[eventTrackType] = now;
-        if (remoteCommandEvidence) {
-            self.lastRemoteCommandAlertTimeByType[eventTrackType] = now;
-        }
         if (hasRecentPush && self.lastPushLine && ![self.lastPushLine isEqualToString:formattedLine]) {            [matched addObject:self.lastPushLine];
         }
         if (hasRecentModerateB && self.lastModerateSignalLine && ![self.lastModerateSignalLine isEqualToString:formattedLine]) {
@@ -763,8 +737,6 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     result.matchedLines = matched;
     result.timestamp = now;
     result.previousAlertTime = previousAlertTime;
-    result.previousRemoteCommandAlertTime = previousRemoteCommandAlertTime;
-    result.remoteCommandEvidence = remoteCommandEvidence;
     return result;
 }
 
@@ -780,16 +752,6 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
             self.lastAlertTimeByType[type] = result.previousAlertTime;
         } else {
             [self.lastAlertTimeByType removeObjectForKey:type];
-        }
-    }
-    if (result.remoteCommandEvidence) {
-        NSDate *currentRemote = self.lastRemoteCommandAlertTimeByType[type];
-        if (currentRemote != nil && [currentRemote isEqualToDate:result.timestamp]) {
-            if (result.previousRemoteCommandAlertTime != nil) {
-                self.lastRemoteCommandAlertTimeByType[type] = result.previousRemoteCommandAlertTime;
-            } else {
-                [self.lastRemoteCommandAlertTimeByType removeObjectForKey:type];
-            }
         }
     }
 }
