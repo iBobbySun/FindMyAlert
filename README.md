@@ -36,11 +36,11 @@ clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/LiveLogStream.m Test
 bash Scripts/build_tipa.sh
 ```
 
-构建产物：`build/FindMyAlert_v1.0.18.tipa`
+构建产物：`build/FindMyAlert_v1.0.19.tipa`
 
 ## 真机安装与使用（iOS 15.4 Dopamine roothide）
 
-1. 将 `build/FindMyAlert_v1.0.18.tipa` 发送到手机，使用 **TrollStore** 安装。
+1. 将 `build/FindMyAlert_v1.0.19.tipa` 发送到手机，使用 **TrollStore** 安装。
 2. 首次打开 **find my**：
    - 允许通知权限（建议在「系统设置 → 通知 → find my」确认横幅、锁屏、声音、时效性通知均开启）。
 3. 在 **通知设置** 标签页选择接收哪些查岗类型（默认「查找设备」与「查找联系人」都接收，可只保留一种），并定制你希望显示的通知标题/副标题/正文（支持快捷伪装模板），分别点击「发送 App 测试通知」与「由后台守护进程发送测试通知」确认弹窗正常。
