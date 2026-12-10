@@ -364,14 +364,19 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
                     FMAMessageFilterKind kind = FMAFilterKindForProcess(proc);
                     if (!isSelf && kind == FMAMessageFilterKindUnwatched) return;
                     NSString *msg = [event composedMessage];
-                    if (!isSelf && kind != FMAMessageFilterKindAlways &&
-                        !FMAMessageFilterPasses(kind, msg)) {
-                        return;
-                    }
-
+                    BOOL relevant = isSelf || kind == FMAMessageFilterKindAlways ||
+                                    FMAMessageFilterPasses(kind, msg);
                     NSString *sub = [event subsystem];
                     NSString *cat = [event category];
                     NSDate *dt = [event date];
+
+                    // Calibration capture: see every delivered line, including the ones the
+                    // relevance filter is about to drop. The daemon's own lines are not captured.
+                    if (!isSelf && innerSelf.rawEventCallback) {
+                        innerSelf.rawEventCallback(proc, sub, cat, msg, dt, relevant);
+                    }
+                    if (!relevant) return;
+
                     innerSelf.eventCallback(proc, sub, cat, msg, dt);
                 } @catch (NSException *ex) {
                     // Best effort: a malformed/deallocated event must never crash the daemon.

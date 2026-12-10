@@ -817,6 +817,80 @@ static void testStrictRequiresExplicitCommands(void) {
     assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice], "Strict: device locate keeps its classification");
 }
 
+static void testCaptureVerdicts(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700024000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.cooldownSeconds = 30;
+    cfg.ignoreSelfFindMy = YES;
+
+    // Noise and self-open markers report why they were dropped.
+    FMADetectionEngine *noiseEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *noise = [noiseEngine processLogEventWithProcess:@"findmydeviced"
+                                                              subsystem:@"com.apple.icloud.findmydeviced"
+                                                               category:@"daemon"
+                                                                message:@"Sending periodic heartbeat and battery check"
+                                                              timestamp:t0];
+    assertTrue(noise == nil && [noiseEngine.lastDropReason isEqualToString:@"noise"], "Noise drop reason is reported");
+
+    FMADetectionEngine *markerEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *marker = [markerEngine processLogEventWithProcess:@"FindMy"
+                                                               subsystem:@"com.apple.UIKit"
+                                                                category:@"AppLifecycle"
+                                                                 message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                                                               timestamp:t0];
+    assertTrue(marker == nil && [markerEngine.lastDropReason isEqualToString:@"self-open-marker"],
+               "Self-open marker drop reason is reported");
+
+    // A push receipt is labelled as push evidence.
+    FMADetectionEngine *pushEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *push = [pushEngine processLogEventWithProcess:@"fmfd"
+                                                            subsystem:@"com.apple.icloud.fmfd"
+                                                             category:@"_"
+                                                              message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                                                            timestamp:t0];
+    assertTrue(push != nil && [push.verdict isEqualToString:@"push-evidence"], "Push receipt is labelled push evidence");
+
+    // A moderate line without any push is a signal, but not a trigger.
+    FMADetectionEngine *modEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *moderate = [modEngine processLogEventWithProcess:@"fmfd"
+                                                               subsystem:@"com.apple.icloud.fmfd"
+                                                                category:@"_"
+                                                                 message:@"Location updates received."
+                                                               timestamp:t0];
+    assertTrue(moderate != nil && [moderate.verdict isEqualToString:@"no-trigger"], "Moderate line without a push is no-trigger");
+
+    // A trigger that the cooldown suppresses carries the suppression reason.
+    FMADetectionEngine *cooldownEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *first = [cooldownEngine processLogEventWithProcess:@"fmfd"
+                                                                subsystem:@"com.apple.icloud.fmfd"
+                                                                 category:@"_"
+                                                                  message:@"publishLocation requested"
+                                                                timestamp:t0];
+    assertTrue(first != nil && [first.verdict isEqualToString:@"triggered"], "Triggered event is labelled triggered");
+    FMADetectionResult *second = [cooldownEngine processLogEventWithProcess:@"fmfd"
+                                                                 subsystem:@"com.apple.icloud.fmfd"
+                                                                  category:@"_"
+                                                                   message:@"sendLocation requested"
+                                                                 timestamp:[t0 dateByAddingTimeInterval:5.0]];
+    assertTrue(second != nil && [second.verdict isEqualToString:@"suppressed-cooldown"], "Cooldown suppression is labelled");
+
+    // A trigger inside the self-open window carries the self-open reason.
+    FMADetectionEngine *selfEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [selfEngine processLogEventWithProcess:@"FindMy"
+                                 subsystem:@"com.apple.UIKit"
+                                  category:@"AppLifecycle"
+                                   message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                                 timestamp:t0];
+    FMADetectionResult *selfSuppressed = [selfEngine processLogEventWithProcess:@"fmfd"
+                                                                    subsystem:@"com.apple.icloud.fmfd"
+                                                                     category:@"_"
+                                                                      message:@"publishLocation requested"
+                                                                    timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(selfSuppressed != nil && [selfSuppressed.verdict isEqualToString:@"suppressed-self-open"],
+               "Self-open suppression is labelled");
+}
+
 static void testLegacyConfigTextMigration(void) {
     NSDictionary *legacy = @{
         @"deviceTitle": @"查找设备定位提醒",
@@ -860,6 +934,7 @@ int main(int argc, const char * argv[]) {
         testDeviceModerateAndDefaultsLogsDoNotTrigger();
         testPushActivityOrdering();
         testStrictRequiresExplicitCommands();
+        testCaptureVerdicts();
         testLegacyConfigTextMigration();
         printf("ALL DETECTION ENGINE TESTS PASSED\n");
     }

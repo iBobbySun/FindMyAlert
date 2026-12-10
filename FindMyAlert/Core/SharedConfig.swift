@@ -5,6 +5,7 @@ enum FMAPaths {
     static let configPath = "/var/mobile/Library/Preferences/FindMyAlert/config.json"
     static let eventsPath = "/var/mobile/Library/Preferences/FindMyAlert/events.jsonl"
     static let rawLogsPath = "/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl"
+    static let capturePath = "/var/mobile/Library/Preferences/FindMyAlert/capture.jsonl"
     static let daemonPidPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.pid"
     static let daemonStatusPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json"
     static let daemonLogPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.log"
@@ -65,6 +66,8 @@ struct AlertConfig: Codable, Equatable {
     var ignoreSelfFindMy: Bool = true
     var includeDebugLogs: Bool = false
     var extraKeywords: [String] = []
+    /// Epoch seconds until which the daemon records a calibration capture; 0 when off.
+    var captureUntil: Double = 0
 
     init() {}
 
@@ -84,6 +87,7 @@ struct AlertConfig: Codable, Equatable {
         systemAlertFallback = try container.decodeIfPresent(Bool.self, forKey: .systemAlertFallback) ?? defaults.systemAlertFallback
         sensitivity = try container.decodeIfPresent(Int.self, forKey: .sensitivity) ?? defaults.sensitivity
         cooldownSeconds = try container.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? defaults.cooldownSeconds
+        captureUntil = try container.decodeIfPresent(Double.self, forKey: .captureUntil) ?? defaults.captureUntil
         ignoreSelfFindMy = try container.decodeIfPresent(Bool.self, forKey: .ignoreSelfFindMy) ?? defaults.ignoreSelfFindMy
         includeDebugLogs = try container.decodeIfPresent(Bool.self, forKey: .includeDebugLogs) ?? defaults.includeDebugLogs
         extraKeywords = try container.decodeIfPresent([String].self, forKey: .extraKeywords) ?? defaults.extraKeywords

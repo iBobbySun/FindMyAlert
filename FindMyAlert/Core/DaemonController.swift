@@ -92,6 +92,28 @@ final class DaemonController: ObservableObject {
         config.save(notifyDaemon: true)
     }
 
+    /// Starts a bounded calibration capture: the daemon records every delivered log line of the
+    /// watched processes together with the engine's verdict until the deadline or line limit.
+    func startCapture(minutes: Double = 10) {
+        config.captureUntil = Date().timeIntervalSince1970 + minutes * 60
+        saveConfig()
+        refreshAfterConfigChange()
+    }
+
+    func stopCapture() {
+        config.captureUntil = 0
+        saveConfig()
+        refreshAfterConfigChange()
+    }
+
+    private func refreshAfterConfigChange() {
+        // The daemon applies the new config from the Darwin notification; re-read its status
+        // shortly afterwards so captureActive / captureLines reflect the change.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.refreshStatusAndLogs()
+        }
+    }
+
     func refreshAll() {
         refreshStatusAndLogs()
         refreshRoothideStatus()

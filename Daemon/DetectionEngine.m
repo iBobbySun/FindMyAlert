@@ -6,6 +6,7 @@ NSString * const kFMAStateDir = @"/var/mobile/Library/Preferences/FindMyAlert";
 NSString * const kFMAConfigPath = @"/var/mobile/Library/Preferences/FindMyAlert/config.json";
 NSString * const kFMAEventsPath = @"/var/mobile/Library/Preferences/FindMyAlert/events.jsonl";
 NSString * const kFMARawLogsPath = @"/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl";
+NSString * const kFMACapturePath = @"/var/mobile/Library/Preferences/FindMyAlert/capture.jsonl";
 NSString * const kFMADaemonPidPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.pid";
 NSString * const kFMADaemonStatusPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json";
 
@@ -76,6 +77,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     cfg.systemAlertFallback = NO;
     cfg.sensitivity = FMASensitivityBalanced;
     cfg.cooldownSeconds = 30.0;
+    cfg.captureUntil = 0;
     cfg.ignoreSelfFindMy = YES;
     cfg.includeDebugLogs = NO;
     cfg.extraKeywords = @[];
@@ -108,6 +110,9 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     NSTimeInterval cd = FMADoubleOrDefault(dict[@"cooldownSeconds"], cfg.cooldownSeconds);
     if (cd < 0) cd = 0;
     cfg.cooldownSeconds = cd;
+
+    NSTimeInterval captureUntil = FMADoubleOrDefault(dict[@"captureUntil"], 0);
+    cfg.captureUntil = captureUntil > 0 ? captureUntil : 0;
 
     cfg.ignoreSelfFindMy = FMABoolOrDefault(dict[@"ignoreSelfFindMy"], cfg.ignoreSelfFindMy);
     cfg.includeDebugLogs = FMABoolOrDefault(dict[@"includeDebugLogs"], cfg.includeDebugLogs);
@@ -171,6 +176,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
         @"systemAlertFallback": @(self.systemAlertFallback),
         @"sensitivity": @(self.sensitivity),
         @"cooldownSeconds": @(self.cooldownSeconds),
+        @"captureUntil": @(self.captureUntil),
         @"ignoreSelfFindMy": @(self.ignoreSelfFindMy),
         @"includeDebugLogs": @(self.includeDebugLogs),
         @"extraKeywords": self.extraKeywords ?: @[]
@@ -183,6 +189,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
 @end
 
 @interface FMADetectionEngine ()
+@property (nonatomic, copy, readwrite) NSString *lastDropReason;
 @property (nonatomic, strong, nullable) NSDate *lastSelfFindMyOpenTime;
 @property (nonatomic, strong, nullable) NSDate *lastPushTime;
 @property (nonatomic, copy, nullable) NSString *lastPushType;
@@ -244,7 +251,11 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
                                                    category:(nullable NSString *)category
                                                     message:(nullable NSString *)message
                                                   timestamp:(nullable NSDate *)timestamp {
-    if (process.length == 0) return nil;
+    self.lastDropReason = @"";
+    if (process.length == 0) {
+        self.lastDropReason = @"invalid-process";
+        return nil;
+    }
     NSDate *now = timestamp ?: [NSDate date];
     NSString *procLower = process.lowercaseString;
     NSString *subLower = (subsystem ?: @"").lowercaseString;
@@ -264,6 +275,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
         if (hasPositiveLifecycle && !hasNegativeLifecycle) {
             self.lastSelfFindMyOpenTime = now;
         }
+        self.lastDropReason = @"self-open-marker";
         return nil;
     }
     if (([procLower isEqualToString:@"springboard"] || [procLower isEqualToString:@"runningboardd"]) &&
@@ -271,6 +283,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
         !hasNegativeLifecycle &&
         hasPositiveLifecycle) {
         self.lastSelfFindMyOpenTime = now;
+        self.lastDropReason = @"self-open-marker";
         return nil;
     }
 
@@ -282,6 +295,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     BOOL isLocationd = [procLower isEqualToString:@"locationd"];
 
     if (!isFindMyDaemon && !isApsd && !isLocationd) {
+        self.lastDropReason = @"unwatched-process";
         return nil;
     }
 
@@ -338,6 +352,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     }
 
     if (isNoisyRoutine) {
+        self.lastDropReason = @"noise";
         return nil;
     }
 
@@ -353,6 +368,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
          [msgLower containsString:@"checking for a handler"] ||
          [msgLower containsString:@"found delegate with matching topic"]);
     if (isApsHandlingNoise) {
+        self.lastDropReason = @"aps-noise";
         return nil;
     }
 
@@ -495,12 +511,14 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
             rawOnly.isRelevantRawLog = YES;
             rawOnly.trackType = kFMATrackTypeGeneric;
             rawOnly.confidence = @"raw";
+            rawOnly.verdict = isPushOnlyLog ? @"push-evidence" : @"no-hit";
             rawOnly.process = process;
             rawOnly.summary = @"";
             rawOnly.matchedLines = @[formattedLine];
             rawOnly.timestamp = now;
             return rawOnly;
         }
+        self.lastDropReason = @"irrelevant";
         return nil;
     }
 
@@ -530,6 +548,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
 
     BOOL shouldTrigger = NO;
     NSString *confidence = @"medium";
+    NSString *suppressionReason = nil;
     NSMutableArray<NSString *> *matched = [NSMutableArray array];
 
     switch (self.config.sensitivity) {
@@ -584,6 +603,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
             NSTimeInterval sinceSelf = [now timeIntervalSinceDate:self.lastSelfFindMyOpenTime];
             if (sinceSelf >= 0 && sinceSelf <= kFMASelfOpenWindowSeconds) {
                 shouldTrigger = NO;
+                suppressionReason = @"suppressed-self-open";
             }
         }
     }
@@ -595,6 +615,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
             NSTimeInterval elapsed = [now timeIntervalSinceDate:lastAlert];
             if (elapsed >= 0 && elapsed < self.config.cooldownSeconds) {
                 shouldTrigger = NO;
+                suppressionReason = @"suppressed-cooldown";
             }
         }
     }
@@ -636,6 +657,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     result.isRelevantRawLog = relevantRaw;
     result.trackType = eventTrackType;
     result.confidence = confidence;
+    result.verdict = shouldTrigger ? @"triggered" : (suppressionReason ?: @"no-trigger");
     result.process = process;
     result.summary = summary;
     result.matchedLines = matched;

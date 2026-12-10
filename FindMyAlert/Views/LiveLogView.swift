@@ -1,9 +1,30 @@
+import Foundation
 import SwiftUI
+import UIKit
 
 struct LiveLogView: View {
     @EnvironmentObject var controller: DaemonController
     @State private var newKeyword: String = ""
     @State private var processFilter: String = "all"
+    @State private var showShareSheet = false
+
+    private var captureActive: Bool {
+        controller.snapshot?.captureActive == true
+    }
+
+    private var captureLines: Int {
+        controller.snapshot?.captureLines ?? 0
+    }
+
+    private var captureRemainingText: String {
+        let remaining = controller.config.captureUntil - Date().timeIntervalSince1970
+        guard remaining > 0 else { return "" }
+        return " · 剩余 \(Int(ceil(remaining / 60))) 分钟"
+    }
+
+    private var captureFileExists: Bool {
+        FileManager.default.fileExists(atPath: FMAPaths.capturePath)
+    }
 
     private var filteredLogs: [RawLogEntry] {
         if processFilter == "all" {
@@ -63,6 +84,30 @@ struct LiveLogView: View {
                     .onDelete { idx in
                         controller.config.extraKeywords.remove(atOffsets: idx)
                         controller.saveConfig()
+                    }
+                }
+
+                Section(
+                    header: Text("实机日志捕获（校准规则）"),
+                    footer: Text("捕获会记录所有订阅进程的日志行（包括被过滤掉的）和每行的处理结果，最多 10 分钟或 20000 行；开始新捕获会覆盖上一次的文件。导出后在 Mac 上用 Tools/ReplayCapture 回放。")
+                ) {
+                    if captureActive {
+                        Text("捕获中：已记录 \(captureLines) 行\(captureRemainingText)")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                        Button("停止捕获") {
+                            controller.stopCapture()
+                        }
+                    } else {
+                        Button("开始 10 分钟全量捕获") {
+                            controller.startCapture()
+                        }
+                    }
+
+                    if captureFileExists {
+                        Button("分享捕获文件") {
+                            showShareSheet = true
+                        }
                     }
                 }
 
@@ -132,5 +177,18 @@ struct LiveLogView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .sheet(isPresented: $showShareSheet) {
+            ShareSheet(items: [URL(fileURLWithPath: FMAPaths.capturePath)])
+        }
     }
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

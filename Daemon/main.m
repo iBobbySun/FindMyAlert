@@ -15,6 +15,14 @@
 
 typedef int (*FMAMemoryStatusControlFn)(uint32_t command, pid_t pid, uint32_t flags, void *buffer, size_t buffersize);
 
+// Calibration capture: bounded by time (config.captureUntil) and line count. Every delivered
+// line of a watched process is recorded together with the engine's verdict, so rules can be
+// tuned against real device logs; Tools/ReplayCapture.m replays the file.
+static const uint64_t kFMACaptureMaxLines = 20000;
+static const NSUInteger kFMACaptureMaxMessageLength = 1000;
+static const NSUInteger kFMACaptureBufferFlushBytes = 32 * 1024;
+static const NSTimeInterval kFMACaptureBufferFlushIntervalSeconds = 5.0;
+
 @interface FMADaemonRuntime : NSObject
 @property (nonatomic, strong) FMADetectionEngine *engine;
 @property (nonatomic, strong) FMALiveLogStream *logStream;
@@ -28,6 +36,14 @@ typedef int (*FMAMemoryStatusControlFn)(uint32_t command, pid_t pid, uint32_t fl
 @property (nonatomic, strong) dispatch_queue_t stateQueue;
 @property (nonatomic, copy, nullable) NSString *lastStatusKey;
 @property (nonatomic, assign) BOOL hasWrittenStatus;
+@property (atomic, assign) BOOL captureActive;
+@property (nonatomic, assign) uint64_t captureLineCount;
+@property (nonatomic, assign) NSTimeInterval captureEndsAt;
+/// The captureUntil value already consumed by a capture run, so hitting the line limit does not
+/// restart the same capture on the next event.
+@property (nonatomic, assign) NSTimeInterval captureHandledUntil;
+@property (nonatomic, strong, nullable) NSMutableData *captureBuffer;
+@property (nonatomic, assign) NSTimeInterval captureBufferFlushedAt;
 @end
 
 static FMADaemonRuntime *gRuntime = nil;
@@ -71,6 +87,27 @@ static NSString *FMAISODateNow(NSDate *date) {
     return [iso stringFromDate:date ?: [NSDate date]];
 }
 
+static NSString *FMAISODateNowFractional(NSDate *date) {
+    static NSISO8601DateFormatter *iso = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        iso = [[NSISO8601DateFormatter alloc] init];
+        iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    });
+    return [iso stringFromDate:date ?: [NSDate date]];
+}
+
+static NSString *FMATruncatedMessage(NSString *message, NSUInteger maxLength) {
+    NSString *value = message ?: @"";
+    if (value.length <= maxLength) return value;
+    return [[value substringToIndex:maxLength] stringByAppendingString:@"…"];
+}
+
+static NSString *FMABundleVersion(void) {
+    NSString *version = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"];
+    return version.length > 0 ? version : @"";
+}
+
 @implementation FMADaemonRuntime
 
 - (instancetype)init {
@@ -105,14 +142,16 @@ static NSString *FMAISODateNow(NSDate *date) {
     NSString *streamState = [self streamStateString];
     // Skip the write when nothing observable has changed: the heartbeat used to rewrite the
     // same JSON every 15 seconds even when the daemon was idle.
-    NSString *statusKey = [NSString stringWithFormat:@"%d|%llu|%llu|%llu|%@|%@|%@",
+    NSString *statusKey = [NSString stringWithFormat:@"%d|%llu|%llu|%llu|%@|%@|%@|%d|%llu",
                            self.streamActive,
                            (unsigned long long)self.eventsProcessed,
                            (unsigned long long)self.alertsTriggered,
                            (unsigned long long)self.logStream.droppedEventCount,
                            self.lastError ?: @"",
                            self.lastDeliveryResult ?: @"",
-                           streamState];
+                           streamState,
+                           self.captureActive,
+                           (unsigned long long)self.captureLineCount];
     if (self.hasWrittenStatus && [statusKey isEqualToString:self.lastStatusKey]) {
         return;
     }
@@ -125,6 +164,8 @@ static NSString *FMAISODateNow(NSDate *date) {
         @"updatedAt": FMAISODateNow([NSDate date]),
         @"streamActive": @(self.streamActive),
         @"streamState": streamState,
+        @"captureActive": @(self.captureActive),
+        @"captureLines": @(self.captureLineCount),
         @"eventsProcessed": @(self.eventsProcessed),
         @"alertsTriggered": @(self.alertsTriggered),
         @"droppedEvents": @(self.logStream.droppedEventCount),
@@ -147,6 +188,8 @@ static NSString *FMAISODateNow(NSDate *date) {
 
 - (void)performPeriodicMaintenance {
     dispatch_async(self.stateQueue, ^{
+        [self updateCaptureStateOnQueue];
+        [self flushCaptureBufferOnQueue];
         [self writeStatusSnapshotOnQueue];
         [FMANotifier trimRawLogsIfNeeded];
         [FMANotifier trimEventsIfNeeded];
@@ -162,6 +205,7 @@ static NSString *FMAISODateNow(NSDate *date) {
         if (prevDebug != newCfg.includeDebugLogs) {
             [self.logStream restartWithIncludeDebugLogs:newCfg.includeDebugLogs];
         }
+        [self updateCaptureStateOnQueue];
         [self writeStatusSnapshotOnQueue];
     });
 }
@@ -210,6 +254,155 @@ static NSString *FMAISODateNow(NSDate *date) {
     });
 }
 
+#pragma mark - Calibration capture
+
+- (NSData *)captureJSONLineForRecord:(NSDictionary *)record {
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:record options:0 error:&err];
+    if (err || !json) return nil;
+    NSMutableData *line = [json mutableCopy];
+    [line appendBytes:"\n" length:1];
+    return line;
+}
+
+- (void)captureWriteDataOnQueue:(NSData *)data {
+    if (data.length == 0) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:kFMACapturePath]) {
+        [fm createFileAtPath:kFMACapturePath contents:data attributes:nil];
+        chmod(kFMACapturePath.UTF8String, 0644);
+        return;
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kFMACapturePath];
+    if (!fh) return;
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:data];
+    } @catch (NSException *ex) {
+        // Best effort: capture must never take the daemon down.
+    } @finally {
+        [fh closeFile];
+    }
+    chmod(kFMACapturePath.UTF8String, 0644);
+}
+
+- (void)updateCaptureStateOnQueue {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSTimeInterval endsAt = self.engine.config.captureUntil;
+    if (!self.captureActive) {
+        if (endsAt > now && endsAt != self.captureHandledUntil) {
+            [self startCaptureOnQueueWithEndsAt:endsAt];
+        }
+        return;
+    }
+    if (endsAt <= now) {
+        [self stopCaptureOnQueueWithReason:(endsAt > 0 ? @"deadline" : @"stopped")];
+        return;
+    }
+    if (self.captureLineCount >= kFMACaptureMaxLines) {
+        [self stopCaptureOnQueueWithReason:@"line-limit"];
+    }
+}
+
+- (void)startCaptureOnQueueWithEndsAt:(NSTimeInterval)endsAt {
+    self.captureActive = YES;
+    self.captureEndsAt = endsAt;
+    self.captureHandledUntil = endsAt;
+    self.captureLineCount = 0;
+    self.captureBuffer = [NSMutableData data];
+    self.captureBufferFlushedAt = [[NSDate date] timeIntervalSince1970];
+
+    NSDictionary *header = @{
+        @"type": @"header",
+        @"createdAt": FMAISODateNowFractional([NSDate date]),
+        @"version": FMABundleVersion(),
+        @"captureUntil": @(endsAt),
+        @"config": [self.engine.config toDictionary]
+    };
+    NSData *line = [self captureJSONLineForRecord:header];
+    if (line) {
+        [line writeToFile:kFMACapturePath atomically:YES];
+        chmod(kFMACapturePath.UTF8String, 0644);
+    }
+    [self writeStatusSnapshotOnQueue];
+}
+
+- (void)stopCaptureOnQueueWithReason:(NSString *)reason {
+    if (!self.captureActive) return;
+    [self flushCaptureBufferOnQueue];
+
+    NSDictionary *footer = @{
+        @"type": @"footer",
+        @"reason": reason ?: @"",
+        @"lines": @(self.captureLineCount),
+        @"endedAt": FMAISODateNowFractional([NSDate date])
+    };
+    NSData *line = [self captureJSONLineForRecord:footer];
+    if (line) {
+        [self captureWriteDataOnQueue:line];
+    }
+    self.captureActive = NO;
+    self.captureBuffer = nil;
+    [self writeStatusSnapshotOnQueue];
+}
+
+- (void)appendCaptureRecordOnQueue:(NSDictionary *)record {
+    if (!self.captureActive) return;
+    NSData *line = [self captureJSONLineForRecord:record];
+    if (!line) return;
+    if (!self.captureBuffer) {
+        self.captureBuffer = [NSMutableData data];
+    }
+    [self.captureBuffer appendData:line];
+    self.captureLineCount += 1;
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (self.captureBuffer.length >= kFMACaptureBufferFlushBytes ||
+        now - self.captureBufferFlushedAt >= kFMACaptureBufferFlushIntervalSeconds) {
+        [self flushCaptureBufferOnQueue];
+    }
+}
+
+- (void)flushCaptureBufferOnQueue {
+    if (self.captureBuffer.length == 0) return;
+    NSData *data = self.captureBuffer;
+    self.captureBuffer = [NSMutableData data];
+    self.captureBufferFlushedAt = [[NSDate date] timeIntervalSince1970];
+    [self captureWriteDataOnQueue:data];
+}
+
+- (void)captureEventOnQueueWithProcess:(NSString *)process
+                             subsystem:(NSString *)subsystem
+                              category:(NSString *)category
+                               message:(NSString *)message
+                             timestamp:(NSDate *)timestamp
+                              relevant:(BOOL)relevant
+                                result:(FMADetectionResult *)result {
+    if (!self.captureActive) return;
+    NSMutableDictionary *record = [NSMutableDictionary dictionary];
+    record[@"type"] = @"event";
+    record[@"timestamp"] = FMAISODateNowFractional(timestamp);
+    record[@"process"] = process ?: @"";
+    record[@"subsystem"] = subsystem ?: @"";
+    record[@"category"] = category ?: @"";
+    record[@"message"] = FMATruncatedMessage(message, kFMACaptureMaxMessageLength);
+    record[@"relevant"] = @(relevant);
+    if (!relevant) {
+        record[@"verdict"] = @"filtered";
+    } else if (result) {
+        record[@"verdict"] = result.verdict.length > 0
+            ? result.verdict
+            : (result.triggered ? @"triggered" : @"no-trigger");
+        record[@"trackType"] = result.trackType ?: kFMATrackTypeGeneric;
+        record[@"confidence"] = result.confidence ?: @"";
+        record[@"summary"] = result.summary ?: @"";
+    } else {
+        NSString *reason = self.engine.lastDropReason;
+        record[@"verdict"] = reason.length > 0 ? reason : @"dropped";
+    }
+    [self appendCaptureRecordOnQueue:record];
+}
+
 - (void)start {
     [self writePidFile];
     [self writeStatusSnapshot];
@@ -226,6 +419,7 @@ static NSString *FMAISODateNow(NSDate *date) {
         if (!strongSelf) return;
 
         dispatch_async(strongSelf.stateQueue, ^{
+            [strongSelf updateCaptureStateOnQueue];
             strongSelf.eventsProcessed += 1;
             strongSelf.lastEventAt = [NSDate date];
             FMADetectionResult *result = [strongSelf.engine processLogEventWithProcess:process
@@ -233,6 +427,13 @@ static NSString *FMAISODateNow(NSDate *date) {
                                                                               category:category
                                                                                message:message
                                                                              timestamp:timestamp];
+            [strongSelf captureEventOnQueueWithProcess:process
+                                             subsystem:subsystem
+                                              category:category
+                                               message:message
+                                             timestamp:timestamp
+                                              relevant:YES
+                                                result:result];
             if (!result) return;
 
             // Diagnostic evidence lines copy raw system log content into the unified log and
@@ -300,11 +501,32 @@ static NSString *FMAISODateNow(NSDate *date) {
         });
     }];
 
+    // Capture also the lines the relevance filter drops. The cheap captureActive check runs on
+    // the stream queue so nothing is queued while no capture is active.
+    self.logStream.rawEventCallback = ^(NSString *process, NSString *subsystem, NSString *category, NSString *message, NSDate *timestamp, BOOL relevant) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.captureActive) return;
+        dispatch_async(strongSelf.stateQueue, ^{
+            [strongSelf updateCaptureStateOnQueue];
+            if (!strongSelf.captureActive || relevant) return;
+            [strongSelf captureEventOnQueueWithProcess:process
+                                             subsystem:subsystem
+                                              category:category
+                                               message:message
+                                             timestamp:timestamp
+                                              relevant:NO
+                                                result:nil];
+        });
+    };
+
     [self.logStream start];
 }
 
 - (void)stop {
     [self.logStream stop];
+    dispatch_sync(self.stateQueue, ^{
+        [self stopCaptureOnQueueWithReason:@"shutdown"];
+    });
     [FMANotifier flushRawLogs];
     [self removePidFile];
 }

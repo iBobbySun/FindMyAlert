@@ -10,7 +10,20 @@ typedef void (^FMALogEventCallback)(NSString *process,
 
 typedef void (^FMAStreamStatusCallback)(BOOL active, NSString * _Nullable errorMessage);
 
+/// Called for every event delivered for a watched process, before the relevance filter, with
+/// whether the filter will pass it. Used by the calibration capture. Not called for the daemon's
+/// own process lines.
+typedef void (^FMARawLogEventCallback)(NSString *process,
+                                       NSString * _Nullable subsystem,
+                                       NSString * _Nullable category,
+                                       NSString * _Nullable message,
+                                       NSDate * _Nullable timestamp,
+                                       BOOL relevant);
+
 @interface FMALiveLogStream : NSObject
+
+/// Optional: receives every delivered event of a watched process (see FMARawLogEventCallback).
+@property (nonatomic, copy, nullable) FMARawLogEventCallback rawEventCallback;
 
 /// YES once the current stream has delivered at least one event. A stream that activated but
 /// never delivers anything is not considered active.
