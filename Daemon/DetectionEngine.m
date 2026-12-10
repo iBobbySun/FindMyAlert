@@ -77,6 +77,8 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     cfg.cooldownSeconds = 30.0;
     cfg.captureUntil = 0;
     cfg.ignoreSelfFindMy = YES;
+    cfg.notifyDevice = YES;
+    cfg.notifyFriends = YES;
     cfg.includeDebugLogs = NO;
     cfg.extraKeywords = @[];
     return cfg;
@@ -113,6 +115,8 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     cfg.captureUntil = captureUntil > 0 ? captureUntil : 0;
 
     cfg.ignoreSelfFindMy = FMABoolOrDefault(dict[@"ignoreSelfFindMy"], cfg.ignoreSelfFindMy);
+    cfg.notifyDevice = FMABoolOrDefault(dict[@"notifyDevice"], cfg.notifyDevice);
+    cfg.notifyFriends = FMABoolOrDefault(dict[@"notifyFriends"], cfg.notifyFriends);
     cfg.includeDebugLogs = FMABoolOrDefault(dict[@"includeDebugLogs"], cfg.includeDebugLogs);
 
     id kw = dict[@"extraKeywords"];
@@ -176,6 +180,8 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         @"cooldownSeconds": @(self.cooldownSeconds),
         @"captureUntil": @(self.captureUntil),
         @"ignoreSelfFindMy": @(self.ignoreSelfFindMy),
+        @"notifyDevice": @(self.notifyDevice),
+        @"notifyFriends": @(self.notifyFriends),
         @"includeDebugLogs": @(self.includeDebugLogs),
         @"extraKeywords": self.extraKeywords ?: @[]
     };
@@ -582,6 +588,21 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         if (suppressForSelfOpen && !remoteCommandEvidence) {
             shouldTrigger = NO;
             suppressionReason = @"suppressed-self-open";
+        }
+    }
+
+    // Per-type notification switches. A disabled type is classified normally but never
+    // notifies. Deciding this before the cooldown also means a suppressed event does not
+    // occupy the cooldown slot, so re-enabling the type takes effect on the next event.
+    // A generic type is not suppressed: with the current classification every trigger is
+    // device or friends, and a future generic signal should not be silently swallowed.
+    if (shouldTrigger) {
+        BOOL typeDisabled =
+            ([eventTrackType isEqualToString:kFMATrackTypeDevice] && !self.config.notifyDevice) ||
+            ([eventTrackType isEqualToString:kFMATrackTypeFriends] && !self.config.notifyFriends);
+        if (typeDisabled) {
+            shouldTrigger = NO;
+            suppressionReason = @"suppressed-disabled-type";
         }
     }
 

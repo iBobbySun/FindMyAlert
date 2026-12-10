@@ -43,6 +43,11 @@ typedef NS_ENUM(NSInteger, FMASensitivity) {
 /// Epoch seconds until which the daemon records a calibration capture; 0 when off.
 @property (nonatomic, assign) NSTimeInterval captureUntil;
 @property (nonatomic, assign) BOOL ignoreSelfFindMy;
+/// Per-type notification switches (both default to YES). A disabled type is still classified
+/// but never triggers, and it does not consume the cooldown slot, so re-enabling it takes
+/// effect on the next event.
+@property (nonatomic, assign) BOOL notifyDevice;
+@property (nonatomic, assign) BOOL notifyFriends;
 @property (nonatomic, assign) BOOL includeDebugLogs;
 @property (nonatomic, copy) NSArray<NSString *> *extraKeywords;
 

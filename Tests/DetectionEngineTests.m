@@ -1292,6 +1292,89 @@ static void testLegacyConfigTextMigration(void) {
     assertTrue([customCfg.deviceBody isEqualToString:@"我的自定义文案 {time}"], "Custom template is not migrated");
 }
 
+static void testNotificationTypeSwitches(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700030000];
+
+    // Device disabled, friends enabled: a device locate command is still classified but must not
+    // trigger.
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = NO;
+    cfg.cooldownSeconds = 30.0;
+    cfg.notifyDevice = NO;
+    cfg.notifyFriends = YES;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    FMADetectionResult *device = [engine processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.icloud.findmydeviced"
+                                                           category:@"_"
+                                                            message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                          timestamp:t0];
+    assertTrue(device != nil && !device.triggered, "A disabled device type does not trigger");
+    assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice],
+               "The suppressed device event keeps its classification");
+    assertTrue([device.verdict isEqualToString:@"suppressed-disabled-type"],
+               "Disabled type suppression uses its own verdict");
+
+    FMADetectionResult *friends = [engine processLogEventWithProcess:@"fmfd"
+                                                           subsystem:@"com.apple.icloud.fmfd"
+                                                            category:@"server"
+                                                             message:@"publishLocation requested"
+                                                           timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(friends != nil && friends.triggered, "The enabled friends type still triggers");
+
+    // The suppressed device event must not occupy the device cooldown slot: re-enabling the
+    // type should notify on the very next event, not wait for the cooldown to expire.
+    engine.config.notifyDevice = YES;
+    FMADetectionResult *deviceAfterEnable = [engine processLogEventWithProcess:@"findmydeviced"
+                                                                     subsystem:@"com.apple.icloud.findmydeviced"
+                                                                      category:@"_"
+                                                                       message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                                     timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(deviceAfterEnable != nil && deviceAfterEnable.triggered,
+               "Re-enabling a type notifies immediately (no cooldown slot consumed)");
+
+    // Mirror case: friends disabled, device enabled.
+    FMAConfig *friendsOffCfg = [FMAConfig defaultConfig];
+    friendsOffCfg.sensitivity = FMASensitivityBalanced;
+    friendsOffCfg.ignoreSelfFindMy = NO;
+    friendsOffCfg.cooldownSeconds = 0;
+    friendsOffCfg.notifyDevice = YES;
+    friendsOffCfg.notifyFriends = NO;
+    FMADetectionEngine *friendsOff = [[FMADetectionEngine alloc] initWithConfig:friendsOffCfg];
+
+    FMADetectionResult *friendsSuppressed = [friendsOff processLogEventWithProcess:@"fmfd"
+                                                                        subsystem:@"com.apple.icloud.fmfd"
+                                                                         category:@"server"
+                                                                          message:@"publishLocation requested"
+                                                                        timestamp:t0];
+    assertTrue(friendsSuppressed != nil && !friendsSuppressed.triggered,
+               "A disabled friends type does not trigger");
+    assertTrue([friendsSuppressed.trackType isEqualToString:kFMATrackTypeFriends],
+               "The suppressed friends event keeps its classification");
+    assertTrue([friendsSuppressed.verdict isEqualToString:@"suppressed-disabled-type"],
+               "Disabled friends suppression uses its own verdict");
+
+    FMADetectionResult *deviceOn = [friendsOff processLogEventWithProcess:@"findmydeviced"
+                                                               subsystem:@"com.apple.icloud.findmydeviced"
+                                                                category:@"_"
+                                                                 message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                               timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(deviceOn != nil && deviceOn.triggered, "The enabled device type still triggers");
+
+    // Config defaults and round trip: missing keys keep both types enabled; explicit values
+    // survive parsing and serialization.
+    FMAConfig *defaultsCfg = [FMAConfig configFromDictionary:@{}];
+    assertTrue(defaultsCfg.notifyDevice && defaultsCfg.notifyFriends,
+               "Config without the new keys defaults to notifying both types");
+    FMAConfig *parsed = [FMAConfig configFromDictionary:@{@"notifyDevice": @NO, @"notifyFriends": @YES}];
+    assertTrue(!parsed.notifyDevice && parsed.notifyFriends, "Per-type switches parse from JSON");
+    NSDictionary *roundTrip = [[FMAConfig configFromDictionary:@{@"notifyDevice": @NO}] toDictionary];
+    assertTrue([roundTrip[@"notifyDevice"] boolValue] == NO &&
+               [roundTrip[@"notifyFriends"] boolValue] == YES,
+               "The switch keys are written back to the config dictionary");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         testStrictBalancedSensitiveFindMyDevice();
@@ -1327,6 +1410,7 @@ int main(int argc, const char * argv[]) {
         testStrictRequiresExplicitCommands();
         testCaptureVerdicts();
         testLegacyConfigTextMigration();
+        testNotificationTypeSwitches();
         printf("ALL DETECTION ENGINE TESTS PASSED\n");
     }
     return 0;
