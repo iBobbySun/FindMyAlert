@@ -1,6 +1,6 @@
 # FindMyAlert 真机部署与排障手册（RootHide）
 
-> 适用环境：iPhone14,6 / iOS 15.4，Dopamine **RootHide** 越狱 + TrollStore 2.x，FindMyAlert **v1.0.18 及以上**。
+> 适用环境：iPhone14,6 / iOS 15.4，Dopamine **RootHide** 越狱 + TrollStore 2.x，FindMyAlert **v1.0.19 及以上**。
 > 本手册由 `docs/` 下三份 Andromeda 手册改写：组件名、路径、label、权限坑和验证命令均已按 FindMyAlert 实测结果修正（2026-12-10 真机验证）。
 > 通用的 SSH / TrollStore 操作细节仍可对照 [SSH_GUIDE.md](SSH_GUIDE.md) 与 [TROLLSTORE_SSH_INSTALL.md](TROLLSTORE_SSH_INSTALL.md)。
 
@@ -81,7 +81,7 @@ ssh -i ~/.ssh/andromeda_debug_ed25519 \
 # 产物：build/FindMyAlert_v<version>.tipa
 ```
 
-> 注：2026-12-10 的 RootHide 自启修复已包含在当前源码和 `build/FindMyAlert_v1.0.18.tipa` 中，但版本号尚未 bump；正式发版建议升到 `1.0.19`。
+> 注：2026-12-10 的 RootHide 自启修复从 **v1.0.19** 开始发布，产物为 `build/FindMyAlert_v1.0.19.tipa`。
 
 产物中的三个二进制分别用以下 entitlement 签名：
 
@@ -94,7 +94,7 @@ ssh -i ~/.ssh/andromeda_debug_ed25519 \
 打包后校验 helper 权限（必须能看到 `storage.AppBundles`）：
 
 ```bash
-rm -rf /tmp/fma && unzip -oq build/FindMyAlert_v1.0.18.tipa -d /tmp/fma
+rm -rf /tmp/fma && unzip -oq build/FindMyAlert_v1.0.19.tipa -d /tmp/fma
 ldid -e /tmp/fma/Payload/FindMyAlert.app/FindMyAlertRootHelper \
   | grep -E "storage.AppBundles|no-sandbox|platform-application"
 ```
@@ -107,7 +107,7 @@ ldid -e /tmp/fma/Payload/FindMyAlert.app/FindMyAlertRootHelper \
 - **URL Scheme（可全 SSH）**：按 [TROLLSTORE_SSH_INSTALL.md](TROLLSTORE_SSH_INSTALL.md) §2 操作。FindMyAlert 侧只需要替换：
 
   ```bash
-  TIPA=FindMyAlert_v1.0.18.tipa
+  TIPA=FindMyAlert_v1.0.19.tipa
   BUNDLE=com.findmyalert.app
   ```
 
@@ -157,7 +157,7 @@ J=$(ssh -i ~/.ssh/andromeda_debug_ed25519 -p 2222 root@127.0.0.1 \
     'ls -d /var/containers/Bundle/Application/.jbroot-* | head -1')
 
 # 2) 解出 tipa（Mac 侧）
-rm -rf /tmp/fma && unzip -oq build/FindMyAlert_v1.0.18.tipa -d /tmp/fma
+rm -rf /tmp/fma && unzip -oq build/FindMyAlert_v1.0.19.tipa -d /tmp/fma
 
 # 3) 上传 daemon 到 jbroot 暂存路径，helper 到 shell 可执行的 Media
 ssh -i ~/.ssh/andromeda_debug_ed25519 -p 2222 root@127.0.0.1 \
