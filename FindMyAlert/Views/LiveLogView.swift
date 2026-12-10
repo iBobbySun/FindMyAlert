@@ -124,10 +124,9 @@ struct LiveLogView: View {
                 }) {
                     Picker("进程过滤", selection: $processFilter) {
                         Text("全部").tag("all")
-                        Text("apsd").tag("apsd")
                         Text("fmfd").tag("fmfd")
                         Text("findmydeviced").tag("findmydeviced")
-                        Text("locationd").tag("locationd")
+                        Text("locateagent").tag("findmylocateagent")
                     }
                     .pickerStyle(SegmentedPickerStyle())
 

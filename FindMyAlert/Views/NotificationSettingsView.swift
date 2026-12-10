@@ -21,6 +21,19 @@ struct NotificationSettingsView: View {
                         .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
                 }
 
+                Section(
+                    header: Text("接收哪些查岗类型"),
+                    footer: Text("关闭的类型仍会在「实时日志」里显示相关日志，只是不再推送通知；开关修改后立即生效。")
+                ) {
+                    Toggle("接收「查找设备」通知", isOn: $controller.config.notifyDevice)
+                    Toggle("接收「查找联系人」通知", isOn: $controller.config.notifyFriends)
+                    if !controller.config.notifyDevice && !controller.config.notifyFriends {
+                        Label("两种类型都已关闭，将不会收到任何查岗通知", systemImage: "bell.slash.fill")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                }
+
                 Section(header: Text("快捷伪装 / 预设模板")) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {

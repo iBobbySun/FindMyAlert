@@ -64,6 +64,10 @@ struct AlertConfig: Codable, Equatable {
     var sensitivity: Int = DetectionSensitivity.balanced.rawValue
     var cooldownSeconds: Double = 30
     var ignoreSelfFindMy: Bool = true
+    /// Per-type notification switches. A disabled type is still evaluated (and shown in the live
+    /// log), it just never notifies.
+    var notifyDevice: Bool = true
+    var notifyFriends: Bool = true
     var includeDebugLogs: Bool = false
     var extraKeywords: [String] = []
     /// Epoch seconds until which the daemon records a calibration capture; 0 when off.
@@ -89,6 +93,8 @@ struct AlertConfig: Codable, Equatable {
         cooldownSeconds = try container.decodeIfPresent(Double.self, forKey: .cooldownSeconds) ?? defaults.cooldownSeconds
         captureUntil = try container.decodeIfPresent(Double.self, forKey: .captureUntil) ?? defaults.captureUntil
         ignoreSelfFindMy = try container.decodeIfPresent(Bool.self, forKey: .ignoreSelfFindMy) ?? defaults.ignoreSelfFindMy
+        notifyDevice = try container.decodeIfPresent(Bool.self, forKey: .notifyDevice) ?? defaults.notifyDevice
+        notifyFriends = try container.decodeIfPresent(Bool.self, forKey: .notifyFriends) ?? defaults.notifyFriends
         includeDebugLogs = try container.decodeIfPresent(Bool.self, forKey: .includeDebugLogs) ?? defaults.includeDebugLogs
         extraKeywords = try container.decodeIfPresent([String].self, forKey: .extraKeywords) ?? defaults.extraKeywords
     }
