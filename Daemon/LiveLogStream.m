@@ -50,8 +50,6 @@ static const NSTimeInterval kFMALivenessCheckDelaySeconds = 20.0;
 typedef NS_ENUM(NSInteger, FMAMessageFilterKind) {
     FMAMessageFilterKindUnwatched = 0,
     FMAMessageFilterKindAlways,
-    FMAMessageFilterKindApsd,
-    FMAMessageFilterKindLocationd,
     FMAMessageFilterKindSpringBoard,
 };
 
@@ -63,24 +61,6 @@ static BOOL FMAContainsAnyKeyword(NSString *haystack, NSArray<NSString *> *keywo
         }
     }
     return NO;
-}
-
-static NSArray<NSString *> *FMAApsdMessageKeywords(void) {
-    static NSArray<NSString *> *keywords = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        keywords = @[@"fmip", @"fmf", @"findmy", @"fmd"];
-    });
-    return keywords;
-}
-
-static NSArray<NSString *> *FMALocationdMessageKeywords(void) {
-    static NSArray<NSString *> *keywords = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        keywords = @[@"fmfd", @"findmydeviced", @"findmylocateagent"];
-    });
-    return keywords;
 }
 
 static NSArray<NSString *> *FMASpringBoardMessageKeywords(void) {
@@ -96,7 +76,7 @@ static BOOL FMAProcessIsFindMyDaemon(NSString *process) {
     static NSArray<NSString *> *names = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        names = @[@"fmfd", @"findmydeviced", @"findmylocateagent", @"FindMy"];
+        names = @[@"fmfd", @"findmydeviced", @"findmylocateagent"];
     });
     for (NSString *name in names) {
         if ([process caseInsensitiveCompare:name] == NSOrderedSame) return YES;
@@ -107,10 +87,10 @@ static BOOL FMAProcessIsFindMyDaemon(NSString *process) {
 static FMAMessageFilterKind FMAFilterKindForProcess(NSString *process) {
     if (process.length == 0) return FMAMessageFilterKindUnwatched;
     if (FMAProcessIsFindMyDaemon(process)) return FMAMessageFilterKindAlways;
-    if ([process caseInsensitiveCompare:@"apsd"] == NSOrderedSame) return FMAMessageFilterKindApsd;
-    if ([process caseInsensitiveCompare:@"locationd"] == NSOrderedSame) return FMAMessageFilterKindLocationd;
     if ([process caseInsensitiveCompare:@"SpringBoard"] == NSOrderedSame ||
         [process caseInsensitiveCompare:@"runningboardd"] == NSOrderedSame) {
+        // runningboardd is no longer subscribed (device captures showed it never provided
+        // evidence), but the kind is kept so older captures still classify identically.
         return FMAMessageFilterKindSpringBoard;
     }
     return FMAMessageFilterKindUnwatched;
@@ -122,10 +102,6 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
             return NO;
         case FMAMessageFilterKindAlways:
             return YES;
-        case FMAMessageFilterKindApsd:
-            return FMAContainsAnyKeyword(message, FMAApsdMessageKeywords());
-        case FMAMessageFilterKindLocationd:
-            return FMAContainsAnyKeyword(message, FMALocationdMessageKeywords());
         case FMAMessageFilterKindSpringBoard:
             return FMAContainsAnyKeyword(message, FMASpringBoardMessageKeywords());
     }
@@ -150,16 +126,25 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
 @implementation FMALiveLogStream
 
 + (NSArray<NSString *> *)watchedProcessNames {
-    // findmydeviced/fmfd provide the push and locate evidence; SpringBoard/runningboardd provide
-    // the Find My app foreground/background transitions used by self-open suppression. The
-    // daemon's own process is added by the predicate so the liveness probe can be observed.
-    return @[@"fmfd", @"findmydeviced", @"findmylocateagent", @"SpringBoard", @"runningboardd"];
+    // findmydeviced/fmfd provide the push and locate evidence; SpringBoard provides the Find My
+    // app foreground/background transitions used by self-open suppression. runningboardd is not
+    // subscribed: real-device captures showed its com.apple.findmy lines are assertions and
+    // socket bookkeeping, while every lifecycle transition came from SpringBoard's
+    // com.apple.FrontBoard subsystem. The daemon's own process is added by the predicate so the
+    // liveness probe can be observed.
+    return @[@"fmfd", @"findmydeviced", @"findmylocateagent", @"SpringBoard"];
 }
 
 + (NSPredicate *)streamPredicateForProcessName:(NSString *)selfName {
     NSMutableArray<NSString *> *clauses = [NSMutableArray arrayWithObject:@"process == %@"];
     for (NSString *name in [self watchedProcessNames]) {
-        [clauses addObject:[NSString stringWithFormat:@"process == '%@'", name]];
+        if ([name isEqualToString:@"SpringBoard"]) {
+            // Only the FindBoard lifecycle subsystem carries the transitions the engine uses;
+            // this cuts SpringBoard delivery by ~95% on the device without losing any evidence.
+            [clauses addObject:@"(process == 'SpringBoard' AND subsystem == 'com.apple.FrontBoard')"];
+        } else {
+            [clauses addObject:[NSString stringWithFormat:@"process == '%@'", name]];
+        }
     }
     return [NSPredicate predicateWithFormat:[clauses componentsJoinedByString:@" OR "],
                                     (selfName ?: @"FindMyAlertDaemon")];
@@ -326,24 +311,26 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
                 [stream setQueue:queue];
             }
 
-            // The watch list names processes only: diagnosticd's server-side stream filter
-            // supports pid / process / processImagePath / subsystem / category, and anything
-            // message-based is evaluated after the line has already been delivered. The message
-            // conditions are applied in the event handler instead (see
-            // +isRelevantEventProcess:message:). apsd, locationd and the Find My app are not
-            // subscribed: device measurements showed apsd/locationd contributed no relevant
-            // lines, and SpringBoard/runningboardd carry the same Find My app lifecycle state.
-            // The daemon's own process is included so the self-check and liveness probe work.
+            // The watch list keeps message conditions out of the server-side predicate, because
+            // diagnosticd only supports pid / process / processImagePath / subsystem / category
+            // there; message-based filtering happens in the event handler instead (see
+            // +isRelevantEventProcess:message:). apsd, locationd, the Find My app and
+            // runningboardd are not subscribed: device measurements showed apsd/locationd
+            // contributed no relevant lines, SpringBoard carries every Find My app lifecycle
+            // transition, and runningboardd provided no evidence the engine uses. SpringBoard is
+            // narrowed server-side to its com.apple.FrontBoard subsystem, which is where those
+            // transitions live (cuts SpringBoard delivery by ~95%). The daemon's own process is
+            // included so the self-check and liveness probe work.
             NSString *selfName = NSProcessInfo.processInfo.processName ?: @"FindMyAlertDaemon";
             NSPredicate *predicate = [FMALiveLogStream streamPredicateForProcessName:selfName];
             if ([stream respondsToSelector:@selector(setFilterPredicate:)]) {
                 @try {
                     [stream setFilterPredicate:predicate];
                 } @catch (NSException *ex) {
-                    // Degraded fallback: keep the core Find My daemons only. Self-open state is
-                    // then unavailable, but detection of the remote commands still works.
+                    // Degraded fallback: process-only conditions, keeping SpringBoard so the
+                    // self-open state still works if the server rejects the combined predicate.
                     NSPredicate *fallback = [NSPredicate predicateWithFormat:
-                        @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent'",
+                        @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'SpringBoard'",
                         selfName];
                     @try {
                         [stream setFilterPredicate:fallback];

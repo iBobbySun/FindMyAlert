@@ -6,7 +6,7 @@
 ## 核心特性
 
 1. **实时查岗监控（低误报）**
-   - 独立轻量化后台守护进程 `FindMyAlertDaemon` 通过私有框架 `LoggingSupport.framework` (`OSLogEventLiveStream`) 实时分析 `findmydeviced`、`fmfd`、`findmylocateagent` 以及 `SpringBoard` / `runningboardd` 的「查找」App 生命周期日志；`apsd`、`locationd` 实测没有有效贡献，已从订阅中移除。
+   - 独立轻量化后台守护进程 `FindMyAlertDaemon` 通过私有框架 `LoggingSupport.framework` (`OSLogEventLiveStream`) 实时分析 `findmydeviced`、`fmfd`、`findmylocateagent` 以及 `SpringBoard` 的「查找」App 生命周期日志（限 `com.apple.FrontBoard` 子系统）；`apsd`、`locationd`、`runningboardd` 实测没有有效贡献，已从订阅中移除。
    - 多信号时间窗关联状态机 + 噪音过滤（自动忽略 AirTag 信标、常规心跳、本机「查找」App 前后台状态）+ 同类型提醒最小间隔（实时日志页可调，含远程指令重发）。
 2. **完全自定义通知内容**
    - 支持**固定伪装文案**（如快递驿站通知、日程提醒等，原样发送），也支持动态占位符：
@@ -35,11 +35,11 @@ clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/LiveLogStream.m Test
 bash Scripts/build_tipa.sh
 ```
 
-构建产物：`build/FindMyAlert_v1.0.16.tipa`
+构建产物：`build/FindMyAlert_v1.0.17.tipa`
 
 ## 真机安装与使用（iOS 15.4 Dopamine roothide）
 
-1. 将 `build/FindMyAlert_v1.0.16.tipa` 发送到手机，使用 **TrollStore** 安装。
+1. 将 `build/FindMyAlert_v1.0.17.tipa` 发送到手机，使用 **TrollStore** 安装。
 2. 首次打开 **find my**：
    - 允许通知权限（建议在「系统设置 → 通知 → find my」确认横幅、锁屏、声音、时效性通知均开启）。
 3. 在 **通知设置** 标签页定制你希望显示的通知标题/副标题/正文（支持快捷伪装模板），分别点击「发送 App 测试通知」与「由后台守护进程发送测试通知」确认弹窗正常。
@@ -49,7 +49,7 @@ bash Scripts/build_tipa.sh
 
 ## 实机日志捕获与回放（校准规则）
 
-判定规则需要按实机日志校准。**实时日志** 标签页的「实机日志捕获」可以记录一段限时的日志（订阅范围内的全部日志，包括会被相关性过滤掉的行；`apsd`、`locationd` 和「查找」App 已不在订阅范围）：
+判定规则需要按实机日志校准。**实时日志** 标签页的「实机日志捕获」可以记录一段限时的日志（订阅范围内的全部日志，包括会被相关性过滤掉的行；`apsd`、`locationd`、`runningboardd` 和「查找」App 已不在订阅范围）：
 
 1. 点「开始 10 分钟全量捕获」（最多 10 分钟或 20000 行；开始新捕获会覆盖上一次的文件）。
 2. 用另一台设备做一次设备定位和一次联系人定位；需要验证误报时，再打开本机「查找」App 浏览一下。
