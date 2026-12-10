@@ -7,7 +7,7 @@
 
 1. **实时查岗监控（低误报）**
    - 独立轻量化后台守护进程 `FindMyAlertDaemon` 通过私有框架 `LoggingSupport.framework` (`OSLogEventLiveStream`) 实时分析 `findmydeviced`、`fmfd`、`findmylocateagent` 以及 `SpringBoard` / `runningboardd` 的「查找」App 生命周期日志；`apsd`、`locationd` 实测没有有效贡献，已从订阅中移除。
-   - 多信号时间窗关联状态机 + 噪音过滤（自动忽略 AirTag 信标、常规心跳、本机「查找」App 前后台状态）+ 同类型防抖冷却 + 远程指令重发去重。
+   - 多信号时间窗关联状态机 + 噪音过滤（自动忽略 AirTag 信标、常规心跳、本机「查找」App 前后台状态）+ 同类型提醒最小间隔（实时日志页可调，含远程指令重发）。
 2. **完全自定义通知内容**
    - 支持**固定伪装文案**（如快递驿站通知、日程提醒等，原样发送），也支持动态占位符：
      - `{type}`：定位类型（查找设备 / 查找联系人 / 查找位置）
@@ -35,11 +35,11 @@ clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/LiveLogStream.m Test
 bash Scripts/build_tipa.sh
 ```
 
-构建产物：`build/FindMyAlert_v1.0.15.tipa`
+构建产物：`build/FindMyAlert_v1.0.16.tipa`
 
 ## 真机安装与使用（iOS 15.4 Dopamine roothide）
 
-1. 将 `build/FindMyAlert_v1.0.15.tipa` 发送到手机，使用 **TrollStore** 安装。
+1. 将 `build/FindMyAlert_v1.0.16.tipa` 发送到手机，使用 **TrollStore** 安装。
 2. 首次打开 **find my**：
    - 允许通知权限（建议在「系统设置 → 通知 → find my」确认横幅、锁屏、声音、时效性通知均开启）。
 3. 在 **通知设置** 标签页定制你希望显示的通知标题/副标题/正文（支持快捷伪装模板），分别点击「发送 App 测试通知」与「由后台守护进程发送测试通知」确认弹窗正常。
@@ -64,4 +64,4 @@ clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Da
 /tmp/ReplayCapture capture.jsonl
 ```
 
-输出里每一行是引擎对这条日志的处理结果：`triggered`、`suppressed-self-open`、`suppressed-cooldown`、`suppressed-remote-dedupe`、`push-evidence`、`no-trigger`（命中信号但未达到报警条件）、`no-hit`（未命中信号）、`noise`、`aps-noise`、`self-open-marker`、`self-background-marker`、`filtered`（被日志流过滤）。`captured` 列是抓取当时的处理结果，和新结果不同说明规则改动改变了判定。`--sensitivity strict|balanced|sensitive` 可以按指定档位回放，`--quiet` 只输出统计。`Tests/Fixtures/synthetic_capture.jsonl` 是一份格式示例。
+输出里每一行是引擎对这条日志的处理结果：`triggered`、`suppressed-self-open`、`suppressed-cooldown`、`push-evidence`、`no-trigger`（命中信号但未达到报警条件）、`no-hit`（未命中信号）、`noise`、`aps-noise`、`self-open-marker`、`self-background-marker`、`filtered`（被日志流过滤）。`captured` 列是抓取当时的处理结果，和新结果不同说明规则改动改变了判定。`--sensitivity strict|balanced|sensitive` 可以按指定档位回放，`--quiet` 只输出统计。`Tests/Fixtures/synthetic_capture.jsonl` 是一份格式示例。

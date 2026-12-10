@@ -60,8 +60,7 @@ typedef NS_ENUM(NSInteger, FMASensitivity) {
 @property (nonatomic, copy) NSString *trackType;
 @property (nonatomic, copy) NSString *confidence;
 /// How this event was handled: triggered / suppressed-self-open / suppressed-cooldown /
-/// suppressed-remote-dedupe / no-trigger / push-evidence / no-hit. Used by the calibration
-/// capture.
+/// no-trigger / push-evidence / no-hit. Used by the calibration capture.
 @property (nonatomic, copy) NSString *verdict;
 @property (nonatomic, copy) NSString *process;
 @property (nonatomic, copy) NSString *summary;

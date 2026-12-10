@@ -49,14 +49,14 @@ struct LiveLogView: View {
 
                     Stepper(value: $controller.config.cooldownSeconds, in: 0...300, step: 10) {
                         HStack {
-                            Text("同类型防抖冷却")
+                            Text("同类型提醒最小间隔")
                             Spacer()
                             Text("\(Int(controller.config.cooldownSeconds)) 秒")
                                 .foregroundColor(.secondary)
                         }
                     }
 
-                    Toggle("本机打开「查找」App 时自动忽略 (12s)", isOn: $controller.config.ignoreSelfFindMy)
+                    Toggle("本机打开「查找」App 时忽略本机活动", isOn: $controller.config.ignoreSelfFindMy)
                     Toggle("包含 Debug 级系统日志（排障时开启，较耗电）", isOn: $controller.config.includeDebugLogs)
                 }
 

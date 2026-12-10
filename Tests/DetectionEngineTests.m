@@ -368,12 +368,12 @@ static void testRemoteCommandBypassesSelfOpen(void) {
                "Secure Locations chain keeps its friends classification");
 }
 
-static void testRemoteCommandDedupe(void) {
+static void testRemoteCommandUsesConfiguredCooldown(void) {
     NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700028000];
     FMAConfig *cfg = [FMAConfig defaultConfig];
     cfg.sensitivity = FMASensitivityBalanced;
     cfg.ignoreSelfFindMy = NO;
-    cfg.cooldownSeconds = 0;
+    cfg.cooldownSeconds = 30.0;
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
 
     FMADetectionResult *first = [engine processLogEventWithProcess:@"findmydeviced"
@@ -387,43 +387,35 @@ static void testRemoteCommandDedupe(void) {
                                                           subsystem:@"com.apple.icloud.findmydeviced"
                                                            category:@"_"
                                                             message:@"Using handler FMDCommandHandlerLocate for command type <private>"
-                                                          timestamp:[t0 dateByAddingTimeInterval:60.0]];
-    assertTrue(second != nil && !second.triggered, "Remote command retried 60s later is deduplicated");
-    assertTrue([second.verdict isEqualToString:@"suppressed-remote-dedupe"],
-               "Remote dedupe suppression is labelled");
+                                                          timestamp:[t0 dateByAddingTimeInterval:20.0]];
+    assertTrue(second != nil && !second.triggered, "A remote command inside the configured cooldown is suppressed");
+    assertTrue([second.verdict isEqualToString:@"suppressed-cooldown"],
+               "Remote repeat suppression uses the cooldown verdict");
 
     FMADetectionResult *third = [engine processLogEventWithProcess:@"findmydeviced"
                                                          subsystem:@"com.apple.icloud.findmydeviced"
                                                           category:@"_"
                                                            message:@"Using handler FMDCommandHandlerLocate for command type <private>"
-                                                         timestamp:[t0 dateByAddingTimeInterval:120.0]];
-    assertTrue(third != nil && !third.triggered, "Third remote command retry is still deduplicated");
+                                                         timestamp:[t0 dateByAddingTimeInterval:31.0]];
+    assertTrue(third != nil && third.triggered, "A remote command after the configured cooldown triggers again");
 
-    FMADetectionResult *fourth = [engine processLogEventWithProcess:@"findmydeviced"
-                                                          subsystem:@"com.apple.icloud.findmydeviced"
-                                                           category:@"_"
-                                                            message:@"Using handler FMDCommandHandlerLocate for command type <private>"
-                                                          timestamp:[t0 dateByAddingTimeInterval:181.0]];
-    assertTrue(fourth != nil && fourth.triggered, "Remote command after the dedupe window triggers again");
-
-    // A different track type has its own dedupe bucket.
-    FMADetectionEngine *mixed = [[FMADetectionEngine alloc] initWithConfig:cfg];
-    [mixed processLogEventWithProcess:@"findmydeviced"
-                           subsystem:@"com.apple.icloud.findmydeviced"
-                            category:@"_"
-                             message:@"Using handler FMDCommandHandlerLocate for command type <private>"
-                           timestamp:t0];
-    [mixed processLogEventWithProcess:@"findmydeviced"
-                           subsystem:@"com.apple.icloud.findmydeviced"
-                            category:@"secureLocations"
-                             message:@"Received Location Command Push <private>"
-                           timestamp:[t0 dateByAddingTimeInterval:60.0]];
-    FMADetectionResult *contact = [mixed processLogEventWithProcess:@"findmydeviced"
-                                                          subsystem:@"com.apple.icloud.findmydeviced"
-                                                           category:@"secureLocations"
-                                                            message:@"DAEMON API - startLocationMonitoringWithContext <private>"
-                                                          timestamp:[t0 dateByAddingTimeInterval:60.1]];
-    assertTrue(contact != nil && contact.triggered, "A different track type has its own dedupe bucket");
+    // A zero cooldown means every remote command can notify.
+    FMAConfig *noCooldownCfg = [FMAConfig defaultConfig];
+    noCooldownCfg.sensitivity = FMASensitivityBalanced;
+    noCooldownCfg.ignoreSelfFindMy = NO;
+    noCooldownCfg.cooldownSeconds = 0;
+    FMADetectionEngine *noCooldownEngine = [[FMADetectionEngine alloc] initWithConfig:noCooldownCfg];
+    FMADetectionResult *a = [noCooldownEngine processLogEventWithProcess:@"findmydeviced"
+                                                              subsystem:@"com.apple.icloud.findmydeviced"
+                                                               category:@"_"
+                                                                message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                              timestamp:t0];
+    FMADetectionResult *b = [noCooldownEngine processLogEventWithProcess:@"findmydeviced"
+                                                              subsystem:@"com.apple.icloud.findmydeviced"
+                                                               category:@"_"
+                                                                message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                              timestamp:[t0 dateByAddingTimeInterval:10.0]];
+    assertTrue(a.triggered && b.triggered, "Zero cooldown allows repeated remote commands");
 }
 
 static void testDeliveryFailureAllowsRetry(void) {
@@ -465,26 +457,6 @@ static void testDeliveryFailureAllowsRetry(void) {
     assertTrue(blocked != nil && !blocked.triggered, "A successful delivery keeps the cooldown");
     assertTrue([blocked.verdict isEqualToString:@"suppressed-cooldown"],
                "Successful-delivery suppression is labelled cooldown");
-
-    // The remote dedupe is rolled back on failure too.
-    FMAConfig *dedupeCfg = [FMAConfig defaultConfig];
-    dedupeCfg.sensitivity = FMASensitivityBalanced;
-    dedupeCfg.ignoreSelfFindMy = NO;
-    dedupeCfg.cooldownSeconds = 0;
-    FMADetectionEngine *dedupeEngine = [[FMADetectionEngine alloc] initWithConfig:dedupeCfg];
-    FMADetectionResult *firstD = [dedupeEngine processLogEventWithProcess:@"findmydeviced"
-                                                              subsystem:@"com.apple.icloud.findmydeviced"
-                                                               category:@"_"
-                                                                message:@"Using handler FMDCommandHandlerLocate for command type <private>"
-                                                              timestamp:t0];
-    [dedupeEngine noteDeliveryResult:NO forResult:firstD];
-    FMADetectionResult *secondD = [dedupeEngine processLogEventWithProcess:@"findmydeviced"
-                                                               subsystem:@"com.apple.icloud.findmydeviced"
-                                                                category:@"_"
-                                                                 message:@"Using handler FMDCommandHandlerLocate for command type <private>"
-                                                               timestamp:[t0 dateByAddingTimeInterval:60.0]];
-    assertTrue(secondD != nil && secondD.triggered,
-               "A failed delivery also rolls back the remote-command dedupe");
 }
 
 static void testCustomNotificationRendering(void) {
@@ -1260,7 +1232,7 @@ int main(int argc, const char * argv[]) {
         testLifecyclePhrasePrecision();
         testForegroundStateCap();
         testRemoteCommandBypassesSelfOpen();
-        testRemoteCommandDedupe();
+        testRemoteCommandUsesConfiguredCooldown();
         testDeliveryFailureAllowsRetry();
         testCustomNotificationRendering();
         testBugFixesRegression();
