@@ -98,28 +98,34 @@ static void testSelfOpenSuppressionAndCooldown(void) {
     cfg.cooldownSeconds = 30.0;
     FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
 
-    // User opens FindMy locally
+    // User opens FindMy locally.
     [engine processLogEventWithProcess:@"SpringBoard"
                              subsystem:@"com.apple.SpringBoard"
                               category:@"app"
                                message:@"Activating foreground application com.apple.findmy"
                              timestamp:t0];
 
-    // 5 seconds later fmfd refreshes -> suppressed
+    // 5 seconds later fmfd refreshes -> suppressed while the app is still foreground.
     FMADetectionResult *suppressed = [engine processLogEventWithProcess:@"fmfd"
                                                               subsystem:@"com.apple.icloud.fmfd"
                                                                category:@"locate"
                                                                 message:@"publishLocation requested"
                                                               timestamp:[t0 dateByAddingTimeInterval:5.0]];
-    assertTrue(suppressed != nil && !suppressed.triggered, "Self-open FindMy suppresses alert within 12s");
+    assertTrue(suppressed != nil && !suppressed.triggered, "Self-open FindMy suppresses alert while foreground");
 
-    // 20 seconds later fmfd refreshes -> triggers!
+    // The app goes to the background; after the short grace the local refresh is not protected.
+    [engine processLogEventWithProcess:@"FindMy"
+                             subsystem:@"com.apple.UIKit"
+                              category:@"AppLifecycle"
+                               message:@"FMAppDelegate applicationDidEnterBackground(_:)"
+                             timestamp:[t0 dateByAddingTimeInterval:6.0]];
+
     FMADetectionResult *triggered = [engine processLogEventWithProcess:@"fmfd"
                                                              subsystem:@"com.apple.icloud.fmfd"
                                                               category:@"locate"
                                                                message:@"publishLocation requested"
                                                              timestamp:[t0 dateByAddingTimeInterval:20.0]];
-    assertTrue(triggered != nil && triggered.triggered, "Alert fires after self-open window expires");
+    assertTrue(triggered != nil && triggered.triggered, "Alert fires after the FindMy background grace");
 
     // 10 seconds later (within 30s cooldown) -> deduplicated
     FMADetectionResult *dedup = [engine processLogEventWithProcess:@"findmylocateagent"
@@ -144,6 +150,341 @@ static void testSelfOpenSuppressionAndCooldown(void) {
                                                              message:@"publishLocation requested"
                                                            timestamp:[t0 dateByAddingTimeInterval:55.0]];
     assertTrue(afterCd != nil && afterCd.triggered, "findMyFriends triggers again after 30s cooldown");
+}
+
+static void testForegroundStateProtectsLocalRefresh(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700025000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    // The old fixed 12s window let a local refresh + unrelated push through after 12 seconds
+    // while the app was still foreground. The foreground state must keep it suppressed.
+    [engine processLogEventWithProcess:@"FindMy"
+                             subsystem:@"com.apple.UIKit"
+                              category:@"AppLifecycle"
+                               message:@"FMAppDelegate applicationWillEnterForeground(_:)"
+                             timestamp:t0];
+    [engine processLogEventWithProcess:@"fmfd"
+                             subsystem:@"com.apple.icloud.fmfd"
+                              category:@"_"
+                               message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                             timestamp:[t0 dateByAddingTimeInterval:13.0]];
+    FMADetectionResult *suppressed = [engine processLogEventWithProcess:@"fmfd"
+                                                              subsystem:@"com.apple.icloud.fmfd"
+                                                               category:@"_"
+                                                                message:@"Location updates received."
+                                                              timestamp:[t0 dateByAddingTimeInterval:14.0]];
+    assertTrue(suppressed != nil && !suppressed.triggered, "Foreground state suppresses a local refresh after 12s");
+    assertTrue([suppressed.verdict isEqualToString:@"suppressed-self-open"],
+               "Foreground suppression is labelled self-open");
+
+    // Once the app is in the background, the same local refresh is no longer protected.
+    [engine processLogEventWithProcess:@"FindMy"
+                             subsystem:@"com.apple.UIKit"
+                              category:@"AppLifecycle"
+                               message:@"FMAppDelegate applicationDidEnterBackground(_:)"
+                             timestamp:[t0 dateByAddingTimeInterval:15.0]];
+    [engine processLogEventWithProcess:@"fmfd"
+                             subsystem:@"com.apple.icloud.fmfd"
+                              category:@"_"
+                               message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                             timestamp:[t0 dateByAddingTimeInterval:30.0]];
+    FMADetectionResult *afterBackground = [engine processLogEventWithProcess:@"fmfd"
+                                                                   subsystem:@"com.apple.icloud.fmfd"
+                                                                    category:@"_"
+                                                                     message:@"Location updates received."
+                                                                   timestamp:[t0 dateByAddingTimeInterval:31.0]];
+    assertTrue(afterBackground != nil && afterBackground.triggered,
+               "After background the local refresh is no longer protected");
+}
+
+static void testBackgroundGrace(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700025500];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"FindMy"
+                             subsystem:@"com.apple.UIKit"
+                              category:@"AppLifecycle"
+                               message:@"FMAppDelegate applicationDidEnterBackground(_:)"
+                             timestamp:t0];
+    FMADetectionResult *grace = [engine processLogEventWithProcess:@"fmfd"
+                                                         subsystem:@"com.apple.icloud.fmfd"
+                                                          category:@"locate"
+                                                           message:@"publishLocation requested"
+                                                         timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(grace != nil && !grace.triggered, "Background grace still suppresses for 2.5s");
+
+    FMADetectionResult *after = [engine processLogEventWithProcess:@"fmfd"
+                                                        subsystem:@"com.apple.icloud.fmfd"
+                                                         category:@"locate"
+                                                          message:@"publishLocation requested"
+                                                        timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    assertTrue(after != nil && after.triggered, "After the background grace local activity triggers");
+}
+
+static void testLifecyclePhrasePrecision(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700029500];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+
+    // A background assertion acquired by the running app mentions "background" but is not a
+    // transition to the background; it must not end the foreground suppression.
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine processLogEventWithProcess:@"FindMy"
+                             subsystem:@"com.apple.UIKit"
+                              category:@"AppLifecycle"
+                               message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                             timestamp:t0];
+    [engine processLogEventWithProcess:@"runningboardd"
+                             subsystem:@"com.apple.runningboard"
+                              category:@"assertion"
+                               message:@"Acquiring assertion \"Shared Background Assertion 2 for com.apple.findmy\""
+                             timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    FMADetectionResult *stillForeground = [engine processLogEventWithProcess:@"fmfd"
+                                                                  subsystem:@"com.apple.icloud.fmfd"
+                                                                   category:@"locate"
+                                                                    message:@"publishLocation requested"
+                                                                  timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(stillForeground != nil && !stillForeground.triggered,
+               "A background assertion line does not end self-open suppression");
+
+    // The explicit SpringBoard visibility transition does end it.
+    FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine2 processLogEventWithProcess:@"FindMy"
+                              subsystem:@"com.apple.UIKit"
+                               category:@"AppLifecycle"
+                                message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                              timestamp:t0];
+    [engine2 processLogEventWithProcess:@"SpringBoard"
+                              subsystem:@"com.apple.FrontBoard"
+                               category:@"Process"
+                                message:@"[application<com.apple.findmy>:6246] Setting process visibility to: Background"
+                              timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    FMADetectionResult *afterBackground = [engine2 processLogEventWithProcess:@"fmfd"
+                                                                   subsystem:@"com.apple.icloud.fmfd"
+                                                                    category:@"locate"
+                                                                     message:@"publishLocation requested"
+                                                                   timestamp:[t0 dateByAddingTimeInterval:4.0]];
+    assertTrue(afterBackground != nil && afterBackground.triggered,
+               "SpringBoard visibility background ends suppression after the grace");
+}
+
+static void testForegroundStateCap(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700026000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine processLogEventWithProcess:@"FindMy"
+                             subsystem:@"com.apple.UIKit"
+                              category:@"AppLifecycle"
+                               message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                             timestamp:t0];
+    [engine processLogEventWithProcess:@"fmfd"
+                             subsystem:@"com.apple.icloud.fmfd"
+                              category:@"_"
+                               message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                             timestamp:[t0 dateByAddingTimeInterval:598.0]];
+    FMADetectionResult *withinCap = [engine processLogEventWithProcess:@"fmfd"
+                                                             subsystem:@"com.apple.icloud.fmfd"
+                                                              category:@"_"
+                                                               message:@"Location updates received."
+                                                             timestamp:[t0 dateByAddingTimeInterval:599.0]];
+    assertTrue(withinCap != nil && !withinCap.triggered, "Foreground suppression stays within the 10 minute cap");
+
+    // A missing background line must not suppress forever.
+    FMADetectionEngine *engine2 = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [engine2 processLogEventWithProcess:@"FindMy"
+                              subsystem:@"com.apple.UIKit"
+                               category:@"AppLifecycle"
+                                message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                              timestamp:t0];
+    [engine2 processLogEventWithProcess:@"fmfd"
+                              subsystem:@"com.apple.icloud.fmfd"
+                               category:@"_"
+                                message:@"Received APS message (topic: com.apple.mobileme.fmf3) : "
+                              timestamp:[t0 dateByAddingTimeInterval:600.0]];
+    FMADetectionResult *afterCap = [engine2 processLogEventWithProcess:@"fmfd"
+                                                             subsystem:@"com.apple.icloud.fmfd"
+                                                              category:@"_"
+                                                               message:@"Location updates received."
+                                                             timestamp:[t0 dateByAddingTimeInterval:601.0]];
+    assertTrue(afterCap != nil && afterCap.triggered, "Foreground suppression expires at the 10 minute cap");
+}
+
+static void testRemoteCommandBypassesSelfOpen(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700027000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+
+    // Device locate command arriving 1s after the user opens FindMy: it is remote evidence.
+    FMADetectionEngine *deviceEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [deviceEngine processLogEventWithProcess:@"FindMy"
+                                  subsystem:@"com.apple.UIKit"
+                                   category:@"AppLifecycle"
+                                    message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                                  timestamp:t0];
+    FMADetectionResult *device = [deviceEngine processLogEventWithProcess:@"findmydeviced"
+                                                               subsystem:@"com.apple.icloud.findmydeviced"
+                                                                category:@"_"
+                                                                 message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                               timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(device != nil && device.triggered, "Remote device command bypasses self-open suppression");
+    assertTrue([device.trackType isEqualToString:kFMATrackTypeDevice],
+               "Remote device command keeps its device classification");
+
+    // The Secure Locations contact chain is also remote evidence.
+    FMADetectionEngine *friendsEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [friendsEngine processLogEventWithProcess:@"FindMy"
+                                   subsystem:@"com.apple.UIKit"
+                                    category:@"AppLifecycle"
+                                     message:@"FMAppDelegate applicationDidBecomeActive(_:)"
+                                   timestamp:t0];
+    [friendsEngine processLogEventWithProcess:@"findmydeviced"
+                                   subsystem:@"com.apple.icloud.findmydeviced"
+                                    category:@"secureLocations"
+                                     message:@"Received Location Command Push <private>"
+                                   timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    FMADetectionResult *friends = [friendsEngine processLogEventWithProcess:@"findmydeviced"
+                                                                 subsystem:@"com.apple.icloud.findmydeviced"
+                                                                  category:@"secureLocations"
+                                                                   message:@"DAEMON API - startLocationMonitoringWithContext <private>"
+                                                                 timestamp:[t0 dateByAddingTimeInterval:1.1]];
+    assertTrue(friends != nil && friends.triggered, "Secure Locations chain bypasses self-open suppression");
+    assertTrue([friends.trackType isEqualToString:kFMATrackTypeFriends],
+               "Secure Locations chain keeps its friends classification");
+}
+
+static void testRemoteCommandDedupe(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700028000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = NO;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    FMADetectionResult *first = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"_"
+                                                           message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                         timestamp:t0];
+    assertTrue(first != nil && first.triggered, "First remote command triggers");
+
+    FMADetectionResult *second = [engine processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.icloud.findmydeviced"
+                                                           category:@"_"
+                                                            message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                          timestamp:[t0 dateByAddingTimeInterval:60.0]];
+    assertTrue(second != nil && !second.triggered, "Remote command retried 60s later is deduplicated");
+    assertTrue([second.verdict isEqualToString:@"suppressed-remote-dedupe"],
+               "Remote dedupe suppression is labelled");
+
+    FMADetectionResult *third = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"_"
+                                                           message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                         timestamp:[t0 dateByAddingTimeInterval:120.0]];
+    assertTrue(third != nil && !third.triggered, "Third remote command retry is still deduplicated");
+
+    FMADetectionResult *fourth = [engine processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.icloud.findmydeviced"
+                                                           category:@"_"
+                                                            message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                          timestamp:[t0 dateByAddingTimeInterval:181.0]];
+    assertTrue(fourth != nil && fourth.triggered, "Remote command after the dedupe window triggers again");
+
+    // A different track type has its own dedupe bucket.
+    FMADetectionEngine *mixed = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [mixed processLogEventWithProcess:@"findmydeviced"
+                           subsystem:@"com.apple.icloud.findmydeviced"
+                            category:@"_"
+                             message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                           timestamp:t0];
+    [mixed processLogEventWithProcess:@"findmydeviced"
+                           subsystem:@"com.apple.icloud.findmydeviced"
+                            category:@"secureLocations"
+                             message:@"Received Location Command Push <private>"
+                           timestamp:[t0 dateByAddingTimeInterval:60.0]];
+    FMADetectionResult *contact = [mixed processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.icloud.findmydeviced"
+                                                           category:@"secureLocations"
+                                                            message:@"DAEMON API - startLocationMonitoringWithContext <private>"
+                                                          timestamp:[t0 dateByAddingTimeInterval:60.1]];
+    assertTrue(contact != nil && contact.triggered, "A different track type has its own dedupe bucket");
+}
+
+static void testDeliveryFailureAllowsRetry(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700029000];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = NO;
+    cfg.cooldownSeconds = 30.0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    FMADetectionResult *first = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"_"
+                                                           message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                         timestamp:t0];
+    assertTrue(first != nil && first.triggered, "First remote command triggers before delivery");
+    [engine noteDeliveryResult:NO forResult:first];
+
+    FMADetectionResult *retry = [engine processLogEventWithProcess:@"findmydeviced"
+                                                         subsystem:@"com.apple.icloud.findmydeviced"
+                                                          category:@"_"
+                                                           message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                         timestamp:[t0 dateByAddingTimeInterval:10.0]];
+    assertTrue(retry != nil && retry.triggered, "A failed delivery allows the next command to retry");
+
+    // A successful delivery leaves the cooldown in place.
+    FMADetectionEngine *okEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    FMADetectionResult *ok = [okEngine processLogEventWithProcess:@"findmydeviced"
+                                                       subsystem:@"com.apple.icloud.findmydeviced"
+                                                        category:@"_"
+                                                         message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                       timestamp:t0];
+    [okEngine noteDeliveryResult:YES forResult:ok];
+    FMADetectionResult *blocked = [okEngine processLogEventWithProcess:@"findmydeviced"
+                                                            subsystem:@"com.apple.icloud.findmydeviced"
+                                                             category:@"_"
+                                                              message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                            timestamp:[t0 dateByAddingTimeInterval:10.0]];
+    assertTrue(blocked != nil && !blocked.triggered, "A successful delivery keeps the cooldown");
+    assertTrue([blocked.verdict isEqualToString:@"suppressed-cooldown"],
+               "Successful-delivery suppression is labelled cooldown");
+
+    // The remote dedupe is rolled back on failure too.
+    FMAConfig *dedupeCfg = [FMAConfig defaultConfig];
+    dedupeCfg.sensitivity = FMASensitivityBalanced;
+    dedupeCfg.ignoreSelfFindMy = NO;
+    dedupeCfg.cooldownSeconds = 0;
+    FMADetectionEngine *dedupeEngine = [[FMADetectionEngine alloc] initWithConfig:dedupeCfg];
+    FMADetectionResult *firstD = [dedupeEngine processLogEventWithProcess:@"findmydeviced"
+                                                              subsystem:@"com.apple.icloud.findmydeviced"
+                                                               category:@"_"
+                                                                message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                              timestamp:t0];
+    [dedupeEngine noteDeliveryResult:NO forResult:firstD];
+    FMADetectionResult *secondD = [dedupeEngine processLogEventWithProcess:@"findmydeviced"
+                                                               subsystem:@"com.apple.icloud.findmydeviced"
+                                                                category:@"_"
+                                                                 message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                               timestamp:[t0 dateByAddingTimeInterval:60.0]];
+    assertTrue(secondD != nil && secondD.triggered,
+               "A failed delivery also rolls back the remote-command dedupe");
 }
 
 static void testCustomNotificationRendering(void) {
@@ -914,6 +1255,13 @@ int main(int argc, const char * argv[]) {
         testStrictBalancedSensitiveFindMyDevice();
         testNoiseFiltering();
         testSelfOpenSuppressionAndCooldown();
+        testForegroundStateProtectsLocalRefresh();
+        testBackgroundGrace();
+        testLifecyclePhrasePrecision();
+        testForegroundStateCap();
+        testRemoteCommandBypassesSelfOpen();
+        testRemoteCommandDedupe();
+        testDeliveryFailureAllowsRetry();
         testCustomNotificationRendering();
         testBugFixesRegression();
         testDaemonPushReceiptCorrelation();

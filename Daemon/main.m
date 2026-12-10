@@ -479,7 +479,11 @@ static NSString *FMABundleVersion(void) {
                                                                           subtitle:subtitle
                                                                               body:body
                                                                             config:strongSelf.engine.config];
-                strongSelf.lastDeliveryResult = [delivery[@"success"] boolValue]
+                BOOL delivered = [delivery[@"success"] boolValue];
+                // A failed delivery must not hold the cooldown / remote-command dedupe: the next
+                // retried locate command should be allowed to notify.
+                [strongSelf.engine noteDeliveryResult:delivered forResult:result];
+                strongSelf.lastDeliveryResult = delivered
                     ? @"ok"
                     : (delivery[@"error"] ?: @"error");
 

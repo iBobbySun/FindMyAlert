@@ -19,12 +19,24 @@ NSString * const kFMATrackTypeDevice = @"findMyDevice";
 NSString * const kFMATrackTypeFriends = @"findMyFriends";
 NSString * const kFMATrackTypeGeneric = @"findMyGeneric";
 
+// Legacy fallback only: the engine now follows the Find My app's foreground/background state.
+// The fixed window is kept for the case where a foreground marker was seen but no usable state
+// was established (for example an old capture with a single activation line).
 static const NSTimeInterval kFMASelfOpenWindowSeconds = 12.0;
+// Opening the local Find My app protects the transition into the background for a moment, but
+// the app's own refresh must not suppress alerts once it is really gone.
+static const NSTimeInterval kFMASelfOpenBackgroundGraceSeconds = 2.5;
+// Safety cap when the background line never arrives (log loss / stream restart).
+static const NSTimeInterval kFMASelfOpenForegroundCapSeconds = 600.0;
 static const NSTimeInterval kFMAPushCorrelationWindowSeconds = 15.0;
 static const NSTimeInterval kFMALocationCorrelationWindowSeconds = 10.0;
 // Cross-process log delivery can reorder a push line and the activity it caused. Only a nearly
 // simultaneous pair may be correlated in either direction; anything older is unrelated.
 static const NSTimeInterval kFMAOutOfOrderToleranceSeconds = 2.0;
+// A remote locate command is retried about once a minute while the requesting device keeps the
+// locate screen open. One session must produce one notification, so repeated remote-command
+// triggers of the same track type are deduplicated for longer than that retry cadence.
+static const NSTimeInterval kFMARemoteCommandDedupeSeconds = 180.0;
 
 static NSString *FMAStringOrDefault(id val, NSString *fallback) {
     if ([val isKindOfClass:[NSString class]]) {
@@ -185,12 +197,23 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
 
 @end
 
+@interface FMADetectionResult ()
+/// The cooldown and remote-dedupe values that were in place before this result was recorded, so
+/// a failed delivery can roll them back and let the next retried command notify.
+@property (nonatomic, strong, nullable) NSDate *previousAlertTime;
+@property (nonatomic, strong, nullable) NSDate *previousRemoteCommandAlertTime;
+@property (nonatomic, assign) BOOL remoteCommandEvidence;
+@end
+
 @implementation FMADetectionResult
 @end
 
 @interface FMADetectionEngine ()
 @property (nonatomic, copy, readwrite) NSString *lastDropReason;
 @property (nonatomic, strong, nullable) NSDate *lastSelfFindMyOpenTime;
+@property (nonatomic, assign) BOOL selfFindMyForeground;
+@property (nonatomic, strong, nullable) NSDate *lastSelfFindMyForegroundTime;
+@property (nonatomic, strong, nullable) NSDate *lastSelfFindMyBackgroundTime;
 @property (nonatomic, strong, nullable) NSDate *lastPushTime;
 @property (nonatomic, copy, nullable) NSString *lastPushType;
 @property (nonatomic, copy, nullable) NSString *lastPushLine;
@@ -203,6 +226,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
 @property (nonatomic, strong, nullable) NSDate *lastFMFLocalClientSessionTime;
 @property (nonatomic, strong, nullable) NSDate *lastSecureLocationsCommandTime;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lastAlertTimeByType;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lastRemoteCommandAlertTimeByType;
 @end
 
 @implementation FMADetectionEngine
@@ -212,6 +236,7 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     if (self) {
         _config = config ?: [FMAConfig defaultConfig];
         _lastAlertTimeByType = [NSMutableDictionary dictionary];
+        _lastRemoteCommandAlertTimeByType = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -264,27 +289,56 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     NSString *msgLower = msg.lowercaseString;
     NSString *combinedLower = [NSString stringWithFormat:@"%@ %@ %@", subLower, catLower, msgLower];
 
-    BOOL hasNegativeLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"inactive", @"deactivate", @"background", @"suspend", @"terminate", @"didenterbackground"]];
-    BOOL hasPositiveLifecycle = [FMADetectionEngine string:combinedLower containsAny:@[@"foreground", @"launching", @"launch", @"activating", @"activate", @"willenterforeground", @"becameactive", @"becomeactive"]];
+    // Precise lifecycle phrases. A raw "background" / "foreground" substring is too broad here:
+    // SpringBoard logs things like "Shared Background Assertion 2 for com.apple.findmy" and the
+    // Find My app logs routine networking lines that mention these words without a transition.
+    BOOL hasBackgroundTransition = [FMADetectionEngine string:combinedLower containsAny:@[
+        @"didenterbackground", @"setting process visibility to: background"
+    ]];
+    BOOL hasForegroundTransition = [FMADetectionEngine string:combinedLower containsAny:@[
+        @"willenterforeground", @"didbecomeactive",
+        @"setting process visibility to: foreground",
+        @"workspace assertion state did change: foreground",
+        @"activating foreground application"
+    ]];
 
-    // Self-open FindMy detection (used for suppression when user opens Find My app locally).
-    // The Find My app also emits routine background network/refresh logs, so only explicit
-    // foreground/activation lifecycle messages may mark a self-open. Treating every FindMy
-    // log line as "user opened Find My" would suppress genuine remote lookups.
+    // Self-open FindMy state. A fixed "opened N seconds ago" window could not tell "still open"
+    // from "opened recently": it swallowed remote commands that arrived just after opening and
+    // stopped protecting local refreshes after 12 seconds while the app was still foreground.
+    // Track explicit foreground/background transitions instead; routine FindMy network logs do
+    // not change the state.
     if ([procLower isEqualToString:@"findmy"]) {
-        if (hasPositiveLifecycle && !hasNegativeLifecycle) {
-            self.lastSelfFindMyOpenTime = now;
+        if (hasBackgroundTransition) {
+            self.selfFindMyForeground = NO;
+            self.lastSelfFindMyBackgroundTime = now;
+            self.lastDropReason = @"self-background-marker";
+        } else {
+            if (hasForegroundTransition) {
+                self.selfFindMyForeground = YES;
+                self.lastSelfFindMyForegroundTime = now;
+                self.lastSelfFindMyOpenTime = now;
+            }
+            self.lastDropReason = @"self-open-marker";
         }
-        self.lastDropReason = @"self-open-marker";
         return nil;
     }
     if (([procLower isEqualToString:@"springboard"] || [procLower isEqualToString:@"runningboardd"]) &&
-        [combinedLower containsString:@"com.apple.findmy"] &&
-        !hasNegativeLifecycle &&
-        hasPositiveLifecycle) {
-        self.lastSelfFindMyOpenTime = now;
-        self.lastDropReason = @"self-open-marker";
-        return nil;
+        [combinedLower containsString:@"com.apple.findmy"]) {
+        if (hasBackgroundTransition) {
+            self.selfFindMyForeground = NO;
+            self.lastSelfFindMyBackgroundTime = now;
+            self.lastDropReason = @"self-background-marker";
+            return nil;
+        }
+        if (hasForegroundTransition) {
+            self.selfFindMyForeground = YES;
+            self.lastSelfFindMyForegroundTime = now;
+            self.lastSelfFindMyOpenTime = now;
+            self.lastDropReason = @"self-open-marker";
+            return nil;
+        }
+        // A com.apple.findmy line without a lifecycle verb (socket shutdown, assertions) is not
+        // a state change; let it fall through and be dropped as an unwatched process.
     }
 
     BOOL isFindMyDaemon = ([procLower isEqualToString:@"findmydeviced"] ||
@@ -597,14 +651,36 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
         eventTrackType = self.lastPushType;
     }
 
-    if (shouldTrigger) {
-        // Check self-open suppression
-        if (self.config.ignoreSelfFindMy && self.lastSelfFindMyOpenTime != nil) {
+    // A remote locate command originates from the server; opening the local Find My app does not
+    // produce one. Such evidence must bypass self-open suppression, otherwise a command that
+    // arrives just after the user opens Find My is silently lost.
+    BOOL remoteCommandEvidence = secureStartCorrelated ||
+        (hitSignalBStrong && [procLower isEqualToString:@"findmydeviced"]);
+
+    if (shouldTrigger && self.config.ignoreSelfFindMy) {
+        BOOL suppressForSelfOpen = NO;
+        NSTimeInterval sinceForeground = self.lastSelfFindMyForegroundTime
+            ? [now timeIntervalSinceDate:self.lastSelfFindMyForegroundTime] : -1;
+        NSTimeInterval sinceBackground = self.lastSelfFindMyBackgroundTime
+            ? [now timeIntervalSinceDate:self.lastSelfFindMyBackgroundTime] : -1;
+        if (self.selfFindMyForeground) {
+            // Keep suppressing while the app is open, with a cap in case the background line was
+            // never delivered.
+            if (sinceForeground >= 0 && sinceForeground <= kFMASelfOpenForegroundCapSeconds) {
+                suppressForSelfOpen = YES;
+            }
+        } else if (sinceBackground >= 0 && sinceBackground <= kFMASelfOpenBackgroundGraceSeconds) {
+            suppressForSelfOpen = YES;
+        } else if (self.lastSelfFindMyOpenTime != nil && self.lastSelfFindMyBackgroundTime == nil) {
+            // Legacy fallback for captures/markers that never establish a background transition.
             NSTimeInterval sinceSelf = [now timeIntervalSinceDate:self.lastSelfFindMyOpenTime];
             if (sinceSelf >= 0 && sinceSelf <= kFMASelfOpenWindowSeconds) {
-                shouldTrigger = NO;
-                suppressionReason = @"suppressed-self-open";
+                suppressForSelfOpen = YES;
             }
+        }
+        if (suppressForSelfOpen && !remoteCommandEvidence) {
+            shouldTrigger = NO;
+            suppressionReason = @"suppressed-self-open";
         }
     }
 
@@ -620,25 +696,49 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
         }
     }
 
+    if (shouldTrigger && remoteCommandEvidence) {
+        // One locate session retries its command roughly every minute. Keep one alert for the
+        // retry burst; a different track type has its own dedupe bucket.
+        NSDate *lastRemoteAlert = self.lastRemoteCommandAlertTimeByType[eventTrackType];
+        if (lastRemoteAlert != nil) {
+            NSTimeInterval elapsed = [now timeIntervalSinceDate:lastRemoteAlert];
+            if (elapsed >= 0 && elapsed < kFMARemoteCommandDedupeSeconds) {
+                shouldTrigger = NO;
+                suppressionReason = @"suppressed-remote-dedupe";
+            }
+        }
+    }
+
     if (self.config.includeDebugLogs && isSecureLocationsEvent &&
         ([msgLower containsString:@"startlocationmonitoring"] ||
          [msgLower containsString:@"received location command push"])) {
         long long selfMs = self.lastSelfFindMyOpenTime
             ? (long long)([now timeIntervalSinceDate:self.lastSelfFindMyOpenTime] * 1000.0) : -1;
+        long long bgMs = self.lastSelfFindMyBackgroundTime
+            ? (long long)([now timeIntervalSinceDate:self.lastSelfFindMyBackgroundTime] * 1000.0) : -1;
         NSDate *lastAlertDate = self.lastAlertTimeByType[eventTrackType];
         long long alertMs = lastAlertDate
             ? (long long)([now timeIntervalSinceDate:lastAlertDate] * 1000.0) : -1;
         long long cmdMs = self.lastSecureLocationsCommandTime
             ? (long long)([now timeIntervalSinceDate:self.lastSecureLocationsCommandTime] * 1000.0) : -1;
         os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
-                         "FindMyAlert secure type=%{public}@ pushType=%{public}@ push=%d strong=%d start=%d selfMs=%lld alertMs=%lld cmdMs=%lld corr=%d trigger=%d sens=%ld msg=%{public}@",
+                         "FindMyAlert secure type=%{public}@ pushType=%{public}@ push=%d strong=%d start=%d selfMs=%lld fg=%d bgMs=%lld remote=%d alertMs=%lld cmdMs=%lld corr=%d trigger=%d sens=%ld msg=%{public}@",
                          eventTrackType, self.lastPushType ?: @"", hasRecentPush,
-                         hitSignalBStrong, hitSecureLocationsStart, selfMs, alertMs, cmdMs,
+                         hitSignalBStrong, hitSecureLocationsStart, selfMs,
+                         self.selfFindMyForeground, bgMs, remoteCommandEvidence,
+                         alertMs, cmdMs,
                          secureStartCorrelated, shouldTrigger, (long)self.config.sensitivity, msg);
     }
 
+    NSDate *previousAlertTime = nil;
+    NSDate *previousRemoteCommandAlertTime = nil;
     if (shouldTrigger) {
+        previousAlertTime = self.lastAlertTimeByType[eventTrackType];
+        previousRemoteCommandAlertTime = self.lastRemoteCommandAlertTimeByType[eventTrackType];
         self.lastAlertTimeByType[eventTrackType] = now;
+        if (remoteCommandEvidence) {
+            self.lastRemoteCommandAlertTimeByType[eventTrackType] = now;
+        }
         if (hasRecentPush && self.lastPushLine && ![self.lastPushLine isEqualToString:formattedLine]) {            [matched addObject:self.lastPushLine];
         }
         if (hasRecentModerateB && self.lastModerateSignalLine && ![self.lastModerateSignalLine isEqualToString:formattedLine]) {
@@ -662,7 +762,36 @@ static BOOL FMATimeIsNear(NSDate *time, NSDate *reference, NSTimeInterval tolera
     result.summary = summary;
     result.matchedLines = matched;
     result.timestamp = now;
+    result.previousAlertTime = previousAlertTime;
+    result.previousRemoteCommandAlertTime = previousRemoteCommandAlertTime;
+    result.remoteCommandEvidence = remoteCommandEvidence;
     return result;
+}
+
+- (void)noteDeliveryResult:(BOOL)success forResult:(FMADetectionResult *)result {
+    // The cooldown/dedupe is recorded when the trigger is decided so that a burst of log lines
+    // cannot produce several alerts; if the notification never made it out, undo only this
+    // result's entries and let the next retried command try again.
+    if (success || result == nil || result.trackType.length == 0) return;
+    NSString *type = result.trackType;
+    NSDate *currentAlert = self.lastAlertTimeByType[type];
+    if (currentAlert != nil && [currentAlert isEqualToDate:result.timestamp]) {
+        if (result.previousAlertTime != nil) {
+            self.lastAlertTimeByType[type] = result.previousAlertTime;
+        } else {
+            [self.lastAlertTimeByType removeObjectForKey:type];
+        }
+    }
+    if (result.remoteCommandEvidence) {
+        NSDate *currentRemote = self.lastRemoteCommandAlertTimeByType[type];
+        if (currentRemote != nil && [currentRemote isEqualToDate:result.timestamp]) {
+            if (result.previousRemoteCommandAlertTime != nil) {
+                self.lastRemoteCommandAlertTimeByType[type] = result.previousRemoteCommandAlertTime;
+            } else {
+                [self.lastRemoteCommandAlertTimeByType removeObjectForKey:type];
+            }
+        }
+    }
 }
 
 - (NSString *)applyPlaceholdersToTemplate:(NSString *)tpl

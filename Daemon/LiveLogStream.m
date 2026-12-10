@@ -149,6 +149,22 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
 
 @implementation FMALiveLogStream
 
++ (NSArray<NSString *> *)watchedProcessNames {
+    // findmydeviced/fmfd provide the push and locate evidence; SpringBoard/runningboardd provide
+    // the Find My app foreground/background transitions used by self-open suppression. The
+    // daemon's own process is added by the predicate so the liveness probe can be observed.
+    return @[@"fmfd", @"findmydeviced", @"findmylocateagent", @"SpringBoard", @"runningboardd"];
+}
+
++ (NSPredicate *)streamPredicateForProcessName:(NSString *)selfName {
+    NSMutableArray<NSString *> *clauses = [NSMutableArray arrayWithObject:@"process == %@"];
+    for (NSString *name in [self watchedProcessNames]) {
+        [clauses addObject:[NSString stringWithFormat:@"process == '%@'", name]];
+    }
+    return [NSPredicate predicateWithFormat:[clauses componentsJoinedByString:@" OR "],
+                                    (selfName ?: @"FindMyAlertDaemon")];
+}
+
 + (BOOL)isRelevantEventProcess:(NSString *)process message:(NSString *)message {
     if (process.length == 0) return NO;
     FMAMessageFilterKind kind = FMAFilterKindForProcess(process);
@@ -314,20 +330,20 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
             // supports pid / process / processImagePath / subsystem / category, and anything
             // message-based is evaluated after the line has already been delivered. The message
             // conditions are applied in the event handler instead (see
-            // +isRelevantEventProcess:message:). The daemon's own process is included so the
-            // startup self-check and the liveness probe can be observed.
+            // +isRelevantEventProcess:message:). apsd, locationd and the Find My app are not
+            // subscribed: device measurements showed apsd/locationd contributed no relevant
+            // lines, and SpringBoard/runningboardd carry the same Find My app lifecycle state.
+            // The daemon's own process is included so the self-check and liveness probe work.
             NSString *selfName = NSProcessInfo.processInfo.processName ?: @"FindMyAlertDaemon";
-            NSPredicate *predicate = [NSPredicate predicateWithFormat:
-                @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy' OR "
-                 "process == 'apsd' OR process == 'locationd' OR process == 'SpringBoard' OR process == 'runningboardd'",
-                 selfName];
+            NSPredicate *predicate = [FMALiveLogStream streamPredicateForProcessName:selfName];
             if ([stream respondsToSelector:@selector(setFilterPredicate:)]) {
                 @try {
                     [stream setFilterPredicate:predicate];
                 } @catch (NSException *ex) {
-                    // Degraded fallback: keep the core Find My daemons only.
+                    // Degraded fallback: keep the core Find My daemons only. Self-open state is
+                    // then unavailable, but detection of the remote commands still works.
                     NSPredicate *fallback = [NSPredicate predicateWithFormat:
-                        @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent' OR process == 'FindMy'",
+                        @"process == %@ OR process == 'fmfd' OR process == 'findmydeviced' OR process == 'findmylocateagent'",
                         selfName];
                     @try {
                         [stream setFilterPredicate:fallback];

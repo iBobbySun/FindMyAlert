@@ -41,6 +41,16 @@ typedef void (^FMARawLogEventCallback)(NSString *process,
 - (void)stop;
 - (void)restartWithIncludeDebugLogs:(BOOL)includeDebugLogs;
 
+/// Processes the live stream subscribes to. apsd, locationd and the Find My app are deliberately
+/// absent: real-device measurements showed apsd/locationd delivered thousands of lines with no
+/// relevant content, and the Find My app lifecycle is covered by SpringBoard / runningboardd.
+/// Exposed for unit tests.
++ (NSArray<NSString *> *)watchedProcessNames;
+
+/// Builds the server-side stream predicate for the watched processes plus the daemon itself.
+/// Exposed for unit tests (evaluate against an NSDictionary with a "process" key).
++ (NSPredicate *)streamPredicateForProcessName:(NSString *)selfName;
+
 /// Stream-level relevance filter: whether an event from `process` whose composed message is
 /// `message` should reach the daemon. The per-process message conditions live here instead of
 /// in the stream predicate, because diagnosticd's server-side filter cannot match message text.
