@@ -44,6 +44,9 @@ static const NSTimeInterval kFMACaptureBufferFlushIntervalSeconds = 5.0;
 @property (nonatomic, assign) NSTimeInterval captureHandledUntil;
 @property (nonatomic, strong, nullable) NSMutableData *captureBuffer;
 @property (nonatomic, assign) NSTimeInterval captureBufferFlushedAt;
+/// Test-notify runs as a short-lived process sharing the state directory; it must never
+/// overwrite the live daemon's status file.
+@property (nonatomic, assign) BOOL suppressesStatusWrites;
 @end
 
 static FMADaemonRuntime *gRuntime = nil;
@@ -139,6 +142,7 @@ static NSString *FMABundleVersion(void) {
 }
 
 - (void)writeStatusSnapshotOnQueue {
+    if (self.suppressesStatusWrites) return;
     NSString *streamState = [self streamStateString];
     // Skip the write when nothing observable has changed: the heartbeat used to rewrite the
     // same JSON every 15 seconds even when the daemon was idle.
@@ -533,6 +537,9 @@ static NSString *FMABundleVersion(void) {
     });
     [FMANotifier flushRawLogs];
     [self removePidFile];
+    // A graceful stop leaves no live daemon behind; remove the status file so the App does not
+    // keep showing stale snapshot fields (stream state, captureActive) for a dead process.
+    [[NSFileManager defaultManager] removeItemAtPath:kFMADaemonStatusPath error:nil];
 }
 
 @end
@@ -556,6 +563,9 @@ int main(int argc, char *argv[]) {
 
         if (argc > 1 && strcmp(argv[1], "--test-notify") == 0) {
             FMADaemonRuntime *rt = [[FMADaemonRuntime alloc] init];
+            // This process exits immediately after printing the result; writing the shared
+            // status snapshot would overwrite the live daemon's PID/stream state with our own.
+            rt.suppressesStatusWrites = YES;
             NSDictionary *out = [rt sendTestNotificationNow];
             NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
             if (json) {

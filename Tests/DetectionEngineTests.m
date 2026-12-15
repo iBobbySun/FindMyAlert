@@ -344,6 +344,44 @@ static void testVisibilityUnknownEndsSelfOpen(void) {
                "Visibility Unknown ends the self-open suppression after the grace");
 }
 
+static void testAssertionReleaseDoesNotReenterForeground(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700029700];
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"Process"
+                               message:@"[application<com.apple.findmy>:7727] Setting process visibility to: Unknown"
+                             timestamp:[t0 dateByAddingTimeInterval:1.0]];
+
+    // Releasing the foreground assertion must not flip the app back to foreground; otherwise
+    // alerts stay suppressed for up to the 600 s cap after the app is closed.
+    FMADetectionResult *release = [engine processLogEventWithProcess:@"SpringBoard"
+                                                           subsystem:@"com.apple.FrontBoard"
+                                                            category:@"ProcessWorkspace"
+                                                             message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = NO)."
+                                                           timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(release == nil && ![engine.lastDropReason isEqualToString:@"self-open-marker"],
+               "Assertion release line is not a foreground marker");
+
+    FMADetectionResult *after = [engine processLogEventWithProcess:@"fmfd"
+                                                         subsystem:@"com.apple.icloud.fmfd"
+                                                          category:@"locate"
+                                                           message:@"publishLocation requested"
+                                                         timestamp:[t0 dateByAddingTimeInterval:6.0]];
+    assertTrue(after != nil && after.triggered,
+               "Alert fires after closing FindMy even when an assertion release line follows");
+}
+
 static void testForegroundStateCap(void) {
     NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700026000];
     FMAConfig *cfg = [FMAConfig defaultConfig];
@@ -1384,6 +1422,7 @@ int main(int argc, const char * argv[]) {
         testBackgroundGrace();
         testLifecyclePhrasePrecision();
         testVisibilityUnknownEndsSelfOpen();
+        testAssertionReleaseDoesNotReenterForeground();
         testForegroundStateCap();
         testRemoteCommandBypassesSelfOpen();
         testRemoteCommandUsesConfiguredCooldown();
