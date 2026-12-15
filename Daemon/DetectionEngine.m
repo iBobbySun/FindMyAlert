@@ -270,12 +270,19 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         @"didenterbackground", @"setting process visibility to: background",
         @"setting process visibility to: unknown"
     ]];
-    BOOL hasForegroundTransition = [FMADetectionEngine string:combinedLower containsAny:@[
-        @"willenterforeground", @"didbecomeactive",
-        @"setting process visibility to: foreground",
-        @"workspace assertion state did change: foreground",
-        @"activating foreground application"
-    ]];
+    // SpringBoard also logs assertion releases that mention "ForegroundFocal" with
+    // acquireAssertion = NO; those end the foreground assertion and must not be treated as a
+    // foreground transition. Excluding the release form is safer than requiring = YES because
+    // real-device lines may omit the acquireAssertion suffix entirely.
+    BOOL isAssertionRelease = ([combinedLower containsString:@"acquireassertion = no"] ||
+                               [combinedLower containsString:@"acquireassertion=no"]);
+    BOOL hasForegroundTransition = !isAssertionRelease &&
+        [FMADetectionEngine string:combinedLower containsAny:@[
+            @"willenterforeground", @"didbecomeactive",
+            @"setting process visibility to: foreground",
+            @"workspace assertion state did change: foreground",
+            @"activating foreground application"
+        ]];
 
     // Self-open FindMy state. The Find My app process itself is not subscribed (its lifecycle is
     // covered by SpringBoard's com.apple.FrontBoard lines); only SpringBoard / runningboardd

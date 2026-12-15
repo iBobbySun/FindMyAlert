@@ -283,10 +283,12 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
     self.liveStore = store;
 
     __weak typeof(self) weakSelf = self;
+    __block BOOL prepareCompleted = NO;
     [store prepareWithCompletionHandler:^(id source, NSError * _Nullable error) {
         dispatch_async(queue, ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.shouldRun || strongSelf.streamGeneration != gen) return;
+            prepareCompleted = YES;
 
             if (error || !source) {
                 NSString *msg = error ? error.localizedDescription : @"prepareWithCompletionHandler 返回空 source";
@@ -348,6 +350,9 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
                 innerSelf.receivedEventCount += 1;
                 if (!innerSelf.isActive) {
                     innerSelf.isActive = YES;
+                    // Only a stream that actually delivers resets the reconnect backoff; a
+                    // stream that activates silently keeps backing off across rebuilds.
+                    innerSelf.retryDelay = 2.0;
                     if (innerSelf.statusCallback) {
                         innerSelf.statusCallback(YES, nil);
                     }
@@ -409,7 +414,6 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
             }
 
             strongSelf.liveStream = stream;
-            strongSelf.retryDelay = 2.0;
             // isActive is reported on the first delivered event; a stream that activated but
             // never delivers anything must not show up as healthy.
 
@@ -420,8 +424,8 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
                 // The private live stream can fail to activate silently (for example when diagnosticd
                 // rejects the request because com.apple.private.logging.stream is missing). Emit our own
                 // os_log event shortly after activation and require the stream to deliver at least one
-                // event (the probe itself qualifies) within the startup window; otherwise surface a real
-                // error to the App instead of pretending the stream is healthy.
+                // event (the probe itself qualifies) within the startup window; otherwise tear the
+                // stream down and schedule a reconnect instead of waiting ~340 s for the liveness probe.
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), queue, ^{
                     __strong typeof(weakSelf) innerSelf = weakSelf;
                     if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen) return;
@@ -433,17 +437,26 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
                     if (!innerSelf || !innerSelf.shouldRun || innerSelf.streamGeneration != gen) return;
                     if (innerSelf.receivedEventCount > 0) return;
 
-                    innerSelf.isActive = NO;
                     NSString *msg = @"实时日志流在启动后 10 秒内没有收到任何事件（含自检日志）。"
                                      "最常见的原因是守护进程缺少 com.apple.private.logging.stream 权限，"
-                                     "或 diagnosticd 拒绝了实时日志流请求。";
-                    if (innerSelf.statusCallback) {
-                        innerSelf.statusCallback(NO, msg);
-                    }
+                                     "或 diagnosticd 拒绝了实时日志流请求。正在重建日志流。";
+                    [innerSelf teardownStreamOnQueueNotify:NO];
+                    [innerSelf scheduleReconnectOnQueueWithError:msg];
                 });
             }
         });
     }];
+
+    // If prepareWithCompletionHandler: never calls back (diagnosticd stalled or private SPI
+    // misbehaving), none of the health checks above would ever be installed. Tear this
+    // generation down and reconnect after a fixed deadline.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), queue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.shouldRun || strongSelf.streamGeneration != gen) return;
+        if (prepareCompleted) return;
+        [strongSelf teardownStreamOnQueueNotify:NO];
+        [strongSelf scheduleReconnectOnQueueWithError:@"日志流 prepare 超时（10 秒未回调），正在重建日志流"];
+    });
 }
 
 - (void)scheduleLivenessProbeOnQueueForGeneration:(uint64_t)gen {

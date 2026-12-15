@@ -27,6 +27,9 @@ static NSString * const kFMADaemonExecName = @"FindMyAlertDaemon";
 static const size_t kFMAMaxDaemonLogBytes = 512 * 1024;
 static const size_t kFMADaemonLogKeepBytes = 64 * 1024;
 static const NSTimeInterval kFMASyncToolTimeoutSeconds = 15.0;
+// A graceful stop has to outlast the daemon's stateQueue, where a notification submission can
+// block up to 2.5 s and further event blocks may already be queued behind it.
+static const int kFMAStopGracePolls = 60; // 60 * 100 ms = 6 s
 
 extern char **environ;
 
@@ -336,6 +339,41 @@ static BOOL FMACopyFile(NSString *source, NSString *destination) {
     return [data writeToFile:destination options:0 error:nil];
 }
 
+static BOOL FMASameFileContents(NSString *pathA, NSString *pathB) {
+    struct stat sa;
+    struct stat sb;
+    if (stat(pathA.UTF8String, &sa) != 0 || stat(pathB.UTF8String, &sb) != 0) return NO;
+    if (sa.st_size <= 0 || sa.st_size != sb.st_size) return NO;
+    NSData *dataA = [NSData dataWithContentsOfFile:pathA];
+    NSData *dataB = [NSData dataWithContentsOfFile:pathB];
+    return dataA != nil && dataB != nil && [dataA isEqualToData:dataB];
+}
+
+// Copies the app's current daemon binary to the stable persistent path when the two differ, and
+// applies the ownership/permissions launchd expects. Used by install and by start so an app
+// update refreshes the copy before the LaunchDaemon is (re)bootstrapped.
+static BOOL FMASyncPersistentDaemon(NSString *jbroot, NSString *daemonPath) {
+    if (daemonPath.length == 0) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:daemonPath]) return NO;
+    NSString *persistentPath = FMAPersistentDaemonPath(jbroot);
+    NSString *persistentDir = [persistentPath stringByDeletingLastPathComponent];
+    [fm createDirectoryAtPath:persistentDir
+  withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @0755}
+                        error:nil];
+    if (![daemonPath isEqualToString:persistentPath]) {
+        if (![fm fileExistsAtPath:persistentPath] || !FMASameFileContents(daemonPath, persistentPath)) {
+            if (!FMACopyFile(daemonPath, persistentPath)) return NO;
+        }
+    }
+    chown(persistentDir.UTF8String, 0, 0);
+    chmod(persistentDir.UTF8String, 0755);
+    chown(persistentPath.UTF8String, 0, 0);
+    chmod(persistentPath.UTF8String, 0755);
+    return YES;
+}
+
 static NSString *FMAFindLaunchctl(NSString *jbroot) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *launchctl = [jbroot stringByAppendingPathComponent:@"usr/bin/launchctl"];
@@ -407,7 +445,7 @@ static int FMAStopDaemonInternal(BOOL unloadLaunchd) {
         kill((pid_t)[num intValue], SIGTERM);
     }
 
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < kFMAStopGracePolls; i++) {
         BOOL anyAlive = NO;
         for (NSNumber *num in targets) {
             pid_t p = (pid_t)[num intValue];
@@ -458,9 +496,12 @@ static int FMAStartDaemon(NSString *daemonPath) {
         NSString *plistBin = ([progArgs isKindOfClass:[NSArray class]] && progArgs.count > 0 && [progArgs[0] isKindOfClass:[NSString class]])
             ? progArgs[0]
             : nil;
-        // The plist points at the persistent copy under the jailbreak root, not at the
-        // app bundle, so compare by existence rather than by the path the app passed in.
-        if (plistBin.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:plistBin]) {
+        // The LaunchDaemon must point at the persistent copy under the jailbreak root. Refresh
+        // that copy from the app's current daemon binary before bootstrap so an app update takes
+        // effect on the next start; a plist that still points elsewhere is stale and is not used.
+        NSString *persistentPath = FMAPersistentDaemonPath(jbroot);
+        BOOL plistUsesPersistentCopy = (plistBin.length > 0 && [plistBin isEqualToString:persistentPath]);
+        if (plistUsesPersistentCopy && FMASyncPersistentDaemon(jbroot, daemonPath)) {
             NSString *launchctl = FMAFindLaunchctl(jbroot);
             NSString *plistArg = FMAJBrootArgumentPath(jbroot, plistPath);
             // Clear stale registrations first, then enable + bootstrap. Avoid the deprecated
@@ -549,7 +590,7 @@ static int FMAStatus(void) {
     return 0;
 }
 
-static int FMARoothideStatus(void) {
+static int FMARoothideStatus(NSString *daemonPath) {
     NSString *jbroot = FMAFindRoothideJBRoot();
     if (!jbroot) {
         FMAPrintJSON(@{@"detected": @NO, @"jbroot": @"", @"installed": @NO, @"stale": @NO});
@@ -569,6 +610,10 @@ static int FMARoothideStatus(void) {
         // container, so treat anything other than the persistent copy as stale.
         if (!plistBin || ![plistBin isEqualToString:persistentPath] ||
             ![[NSFileManager defaultManager] fileExistsAtPath:persistentPath]) {
+            stale = YES;
+        } else if (daemonPath.length > 0 && !FMASameFileContents(daemonPath, persistentPath)) {
+            // The persistent copy is what launchd runs; a difference from the daemon binary
+            // inside the current app bundle means an app update has not been installed yet.
             stale = YES;
         }
     }
@@ -600,22 +645,11 @@ static int FMARoothideInstall(NSString *daemonPath) {
     // Keep the executable outside the app bundle so the job still resolves after
     // TrollStore reinstalls or updates (the bundle container UUID changes).
     NSString *persistentPath = FMAPersistentDaemonPath(jbroot);
-    NSString *persistentDir = [persistentPath stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:persistentDir
-                              withIntermediateDirectories:YES
-                                               attributes:@{NSFilePosixPermissions: @0755}
-                                                    error:nil];
-    if (![daemonPath isEqualToString:persistentPath]) {
-        if (!FMACopyFile(daemonPath, persistentPath)) {
-            FMAPrintJSON(@{@"ok": @NO,
-                           @"error": [NSString stringWithFormat:@"复制守护进程到 %@ 失败", persistentPath]});
-            return 2;
-        }
+    if (!FMASyncPersistentDaemon(jbroot, daemonPath)) {
+        FMAPrintJSON(@{@"ok": @NO,
+                       @"error": [NSString stringWithFormat:@"复制守护进程到 %@ 失败", persistentPath]});
+        return 2;
     }
-    chown(persistentDir.UTF8String, 0, 0);
-    chmod(persistentDir.UTF8String, 0755);
-    chown(persistentPath.UTF8String, 0, 0);
-    chmod(persistentPath.UTF8String, 0755);
 
     NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
     // The daemon logs through os_log; launchd must not need to create a file in the
@@ -755,7 +789,7 @@ int main(int argc, char *argv[]) {
             }
             return rc;
         } else if ([cmd isEqualToString:@"roothide-status"]) {
-            return FMARoothideStatus();
+            return FMARoothideStatus(arg1);
         } else if ([cmd isEqualToString:@"roothide-install"]) {
             return FMARoothideInstall(arg1);
         } else if ([cmd isEqualToString:@"roothide-uninstall"]) {

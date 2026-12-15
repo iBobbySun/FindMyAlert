@@ -61,9 +61,7 @@ final class DaemonController: ObservableObject {
         fmaRegisterDarwinNotificationObserver(observerPtr, FMAPaths.darwinEventPosted) { _, observer, _, _, _ in
             let controller = Unmanaged<DaemonController>.fromOpaque(observer).takeUnretainedValue()
             controller.reloadLogsAndEvents {
-                if let latest = controller.events.first {
-                    NotificationManager.shared.deliverFallbackIfNeeded(forLatestEvent: latest, config: controller.config)
-                }
+                controller.deliverPendingFallbackIfNeeded()
             }
         }
     }
@@ -121,10 +119,14 @@ final class DaemonController: ObservableObject {
 
     func reloadLogsAndEvents(completion: (() -> Void)? = nil) {
         workQueue.async {
+            // Take the signatures before reading: if the daemon appends between the read and the
+            // stat, recording the newer signature would make the next poll skip those lines.
+            let eventsSig = Self.fileSignature(FMAPaths.eventsPath)
+            let rawSig = Self.fileSignature(FMAPaths.rawLogsPath)
             let loadedEvents = AlertEvent.loadAll()
             let loadedRaw = RawLogEntry.loadRecent()
-            self.eventsSignature = Self.fileSignature(FMAPaths.eventsPath)
-            self.rawSignature = Self.fileSignature(FMAPaths.rawLogsPath)
+            self.eventsSignature = eventsSig
+            self.rawSignature = rawSig
             DispatchQueue.main.async {
                 self.events = loadedEvents
                 self.rawLogs = loadedRaw
@@ -152,11 +154,20 @@ final class DaemonController: ObservableObject {
             DispatchQueue.main.async {
                 self.isRunning = running
                 self.daemonPid = running ? (snapshot?.pid ?? 0) : 0
-                self.snapshot = snapshot
+                self.snapshot = running ? snapshot : nil
                 if let events = loadedEvents { self.events = events }
                 if let raw = loadedRaw { self.rawLogs = raw }
+                self.deliverPendingFallbackIfNeeded()
             }
         }
+    }
+
+    /// Relays a recently failed daemon delivery as a local notification. Called from the Darwin
+    /// observer, from polling and from app launch/foreground refresh: Darwin notifications are
+    /// not queued for a suspended or exited App, so foregrounding must also trigger the relay.
+    private func deliverPendingFallbackIfNeeded() {
+        guard let latest = events.first else { return }
+        NotificationManager.shared.deliverFallbackIfNeeded(forLatestEvent: latest, config: config)
     }
 
     private static func readStatusSnapshot() -> DaemonSnapshot? {
@@ -168,8 +179,41 @@ final class DaemonController: ObservableObject {
 
     private static func isDaemonRunning(snapshot: DaemonSnapshot?) -> Bool {
         guard let pid = snapshot?.pid, pid > 1 else { return false }
-        if kill(pid_t(pid), 0) == 0 { return true }
-        return errno == EPERM
+        let processID = pid_t(pid)
+        guard kill(processID, 0) == 0 || errno == EPERM else { return false }
+        // The PID may have been reused by an unrelated process after a crash or reboot; only
+        // count it as the daemon when the executable name matches (when it can be read).
+        if let name = processExecutableName(pid: processID) {
+            return name == "FindMyAlertDaemon"
+        }
+        return true
+    }
+
+    /// Last path component of the executable for a PID via KERN_PROCARGS2, matching the check
+    /// RootHelper performs. Returns nil when the process info cannot be read.
+    private static func processExecutableName(pid: pid_t) -> String? {
+        var maxArgSize: Int32 = 4096
+        var mibArgMax: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        var size = MemoryLayout<Int32>.size
+        if sysctl(&mibArgMax, 2, &maxArgSize, &size, nil, 0) != 0 ||
+            maxArgSize <= Int32(MemoryLayout<Int32>.size) {
+            maxArgSize = 4096
+        }
+
+        let capacity = Int(maxArgSize)
+        var buffer = [UInt8](repeating: 0, count: capacity)
+        var argLen = capacity
+        var mibArgs: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        let rc = buffer.withUnsafeMutableBytes { raw -> Int32 in
+            sysctl(&mibArgs, 3, raw.baseAddress, &argLen, nil, 0)
+        }
+        guard rc == 0, argLen > MemoryLayout<Int32>.size else { return nil }
+        // Layout: int argc, executable path (NUL-terminated), then padding and argv/env strings.
+        var end = MemoryLayout<Int32>.size
+        while end < argLen && buffer[end] != 0 { end += 1 }
+        let start = MemoryLayout<Int32>.size
+        guard end > start, let path = String(bytes: buffer[start..<end], encoding: .utf8) else { return nil }
+        return URL(fileURLWithPath: path).lastPathComponent
     }
 
     private static func fileSignature(_ path: String) -> String {
@@ -263,7 +307,7 @@ final class DaemonController: ObservableObject {
     func refreshRoothideStatus() {
         workQueue.async {
             var outStr: NSString?
-            let rc = fmaSpawnRoot(self.rootHelperPath, ["roothide-status"], &outStr, nil)
+            let rc = fmaSpawnRoot(self.rootHelperPath, ["roothide-status", self.daemonBinaryPath], &outStr, nil)
             if rc == 0, let str = outStr as String?, let data = str.data(using: .utf8),
                let status = try? JSONDecoder().decode(RoothideStatus.self, from: data) {
                 DispatchQueue.main.async {

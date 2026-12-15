@@ -148,6 +148,11 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
                                       subtitle:(NSString *)subtitle
                                           body:(NSString *)body
                                         config:(FMAConfig *)config {
+    // The completion handler runs on an arbitrary thread and may fire after the 2.5 s wait
+    // below has already returned. Every write to the result lives under resultLock and only the
+    // first decision wins, so a late callback can neither race with nor flip the reported result.
+    NSObject *resultLock = [[NSObject alloc] init];
+    __block BOOL resultDecided = NO;
     __block BOOL success = NO;
     __block NSString *errorMessage = @"";
     NSString *method = @"daemon_un";
@@ -157,7 +162,11 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         if ([[UNUserNotificationCenter class] instancesRespondToSelector:@selector(initWithBundleIdentifier:)]) {
             center = [[UNUserNotificationCenter alloc] initWithBundleIdentifier:kFMABundleIdentifier];
         } else {
-            errorMessage = @"UNUserNotificationCenter initWithBundleIdentifier: 不可用";
+            @synchronized (resultLock) {
+                resultDecided = YES;
+                success = NO;
+                errorMessage = @"UNUserNotificationCenter initWithBundleIdentifier: 不可用";
+            }
         }
 
         if (center) {
@@ -189,25 +198,51 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
 
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             [center addNotificationRequest:request withCompletionHandler:^(NSError * _Nullable error) {
-                if (error) {
-                    success = NO;
-                    errorMessage = error.localizedDescription ?: [NSString stringWithFormat:@"UNError %ld", (long)error.code];
-                } else {
-                    success = YES;
-                    errorMessage = @"";
+                @synchronized (resultLock) {
+                    if (!resultDecided) {
+                        resultDecided = YES;
+                        if (error) {
+                            success = NO;
+                            errorMessage = error.localizedDescription ?: [NSString stringWithFormat:@"UNError %ld", (long)error.code];
+                        } else {
+                            success = YES;
+                            errorMessage = @"";
+                        }
+                    }
                 }
                 dispatch_semaphore_signal(sem);
             }];
 
             long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)));
-            if (waitRes != 0) {
-                success = NO;
-                errorMessage = @"UserNotifications 提交超时";
+            @synchronized (resultLock) {
+                if (!resultDecided) {
+                    resultDecided = YES;
+                    // The request is already handed to UserNotifications and may still be
+                    // delivered after this wait expires. Reporting failure would roll back the
+                    // cooldown and make the next retry (or the App fallback) send a duplicate
+                    // notification, so a timeout is counted as submitted instead.
+                    success = YES;
+                    errorMessage = waitRes != 0
+                        ? @"UserNotifications 提交超时（按已提交处理，避免重复通知）"
+                        : @"";
+                }
             }
         }
     } @catch (NSException *ex) {
-        success = NO;
-        errorMessage = [NSString stringWithFormat:@"异常: %@ - %@", ex.name, ex.reason];
+        @synchronized (resultLock) {
+            if (!resultDecided) {
+                resultDecided = YES;
+                success = NO;
+                errorMessage = [NSString stringWithFormat:@"异常: %@ - %@", ex.name, ex.reason];
+            }
+        }
+    }
+
+    BOOL finalSuccess = NO;
+    NSString *finalError = @"";
+    @synchronized (resultLock) {
+        finalSuccess = success;
+        finalError = errorMessage ?: @"";
     }
 
     if (config.systemAlertFallback) {
@@ -215,9 +250,9 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
     }
 
     return @{
-        @"success": @(success),
+        @"success": @(finalSuccess),
         @"method": method,
-        @"error": errorMessage ?: @""
+        @"error": finalError
     };
 }
 

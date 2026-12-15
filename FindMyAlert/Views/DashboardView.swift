@@ -256,7 +256,7 @@ struct DashboardView: View {
                 Label("Dopamine roothide 开机自启", systemImage: "bolt.shield.fill")
                     .font(.subheadline.bold())
                 Spacer()
-                Text(controller.roothideStatus.detected ? (controller.roothideStatus.isStale ? "配置失效" : (controller.roothideStatus.installed ? "已安装" : "未安装")) : "未检测到 jbroot")
+                Text(controller.roothideStatus.detected ? (controller.roothideStatus.isStale ? "需更新" : (controller.roothideStatus.installed ? "已安装" : "未安装")) : "未检测到 jbroot")
                     .font(.caption.bold())
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -270,29 +270,54 @@ struct DashboardView: View {
                 .foregroundColor(.secondary)
 
             if controller.roothideStatus.isStale {
-                Text("检测到开机自启路径已失效，请点击下方卸载并重新安装。")
+                Text(controller.roothideStatus.installed
+                     ? "检测到开机自启配置已失效，或守护进程不是当前版本，请点击下方更新。"
+                     : "检测到开机自启路径已失效，请点击下方卸载并重新安装。")
                     .font(.caption)
                     .foregroundColor(.orange)
             }
 
             if controller.roothideStatus.detected {
                 HStack(spacing: 10) {
-                    Button(action: {
-                        if controller.roothideStatus.installed {
-                            controller.uninstallRoothideLaunchDaemon()
-                        } else {
-                            controller.installRoothideLaunchDaemon()
+                    if controller.roothideStatus.installed && controller.roothideStatus.isStale {
+                        Button(action: { controller.installRoothideLaunchDaemon() }) {
+                            Text("更新开机自启")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.indigo)
+                                .foregroundColor(.white)
+                                .cornerRadius(10)
                         }
-                    }) {
-                        Text(controller.roothideStatus.installed ? "卸载开机自启" : "安装 LaunchDaemon 自启")
-                            .font(.subheadline.bold())
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(controller.roothideStatus.installed ? Color.orange : Color.indigo)
-                            .foregroundColor(.white)
-                            .cornerRadius(10)
+                        .disabled(controller.isBusy)
+                        Button(action: { controller.uninstallRoothideLaunchDaemon() }) {
+                            Text("卸载")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.orange)
+                                .foregroundColor(.white)
+                                .cornerRadius(10)
+                        }
+                        .disabled(controller.isBusy)
+                    } else {
+                        Button(action: {
+                            if controller.roothideStatus.installed {
+                                controller.uninstallRoothideLaunchDaemon()
+                            } else {
+                                controller.installRoothideLaunchDaemon()
+                            }
+                        }) {
+                            Text(controller.roothideStatus.installed ? "卸载开机自启" : "安装 LaunchDaemon 自启")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(controller.roothideStatus.installed ? Color.orange : Color.indigo)
+                                .foregroundColor(.white)
+                                .cornerRadius(10)
+                        }
+                        .disabled(controller.isBusy)
                     }
-                    .disabled(controller.isBusy)
                 }
             }
         }
