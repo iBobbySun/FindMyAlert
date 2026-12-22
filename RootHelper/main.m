@@ -11,20 +11,21 @@
 #import <sys/sysctl.h>
 #import <sys/wait.h>
 #import <unistd.h>
+#import "../Shared/FMAConstants.h"
 
 #ifndef POSIX_SPAWN_SETSID
 #define POSIX_SPAWN_SETSID 0x0400
 #endif
 
-static NSString * const kFMAStateDir = @"/var/mobile/Library/Preferences/FindMyAlert";
-static NSString * const kFMADaemonPidPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.pid";
-static NSString * const kFMADaemonLogPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.log";
-static NSString * const kFMAEventsPath = @"/var/mobile/Library/Preferences/FindMyAlert/events.jsonl";
-static NSString * const kFMARawLogsPath = @"/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl";
-static NSString * const kFMADaemonStatusPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json";
-static NSString * const kFMADaemonLabel = @"com.findmyalert.daemon";
-static NSString * const kFMADaemonExecName = @"FindMyAlertDaemon";
-static NSString * const kFMADarwinClearRawLogs = @"com.findmyalert.app.clearRawLogs";
+static NSString * const kFMAStateDir = FMA_STATE_DIR;
+static NSString * const kFMADaemonPidPath = FMA_DAEMON_PID_PATH;
+static NSString * const kFMADaemonLogPath = FMA_DAEMON_LOG_PATH;
+static NSString * const kFMAEventsPath = FMA_EVENTS_PATH;
+static NSString * const kFMARawLogsPath = FMA_RAW_LOGS_PATH;
+static NSString * const kFMADaemonStatusPath = FMA_DAEMON_STATUS_PATH;
+static NSString * const kFMADaemonLabel = FMA_DAEMON_LABEL;
+static NSString * const kFMADaemonExecName = FMA_DAEMON_EXEC_NAME;
+static NSString * const kFMADarwinClearRawLogs = FMA_DARWIN_CLEAR_RAW_LOGS;
 
 static const size_t kFMAMaxDaemonLogBytes = 512 * 1024;
 static const size_t kFMADaemonLogKeepBytes = 64 * 1024;

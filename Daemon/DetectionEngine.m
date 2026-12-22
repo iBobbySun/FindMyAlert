@@ -1,25 +1,27 @@
 #import "DetectionEngine.h"
+#import "../Shared/FMAConstants.h"
 #import <math.h>
 #import <os/log.h>
 
-NSString * const kFMAStateDir = @"/var/mobile/Library/Preferences/FindMyAlert";
-NSString * const kFMAConfigPath = @"/var/mobile/Library/Preferences/FindMyAlert/config.json";
-NSString * const kFMAEventsPath = @"/var/mobile/Library/Preferences/FindMyAlert/events.jsonl";
-NSString * const kFMARawLogsPath = @"/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl";
-NSString * const kFMACapturePath = @"/var/mobile/Library/Preferences/FindMyAlert/capture.jsonl";
-NSString * const kFMADaemonPidPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.pid";
-NSString * const kFMADaemonLockPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.lock";
-NSString * const kFMADaemonStatusPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json";
+NSString * const kFMAStateDir = FMA_STATE_DIR;
+NSString * const kFMAConfigPath = FMA_CONFIG_PATH;
+NSString * const kFMAEventsPath = FMA_EVENTS_PATH;
+NSString * const kFMARawLogsPath = FMA_RAW_LOGS_PATH;
+NSString * const kFMACapturePath = FMA_CAPTURE_PATH;
+NSString * const kFMADaemonPidPath = FMA_DAEMON_PID_PATH;
+NSString * const kFMADaemonLockPath = FMA_DAEMON_LOCK_PATH;
+NSString * const kFMADaemonStatusPath = FMA_DAEMON_STATUS_PATH;
+NSString * const kFMADaemonLogPath = FMA_DAEMON_LOG_PATH;
 
-NSString * const kFMABundleIdentifier = @"com.findmyalert.app";
-NSString * const kFMADarwinConfigChanged = @"com.findmyalert.app.configChanged";
-NSString * const kFMADarwinEventPosted = @"com.findmyalert.app.event";
-NSString * const kFMADarwinTestNotify = @"com.findmyalert.app.testNotify";
-NSString * const kFMADarwinClearRawLogs = @"com.findmyalert.app.clearRawLogs";
+NSString * const kFMABundleIdentifier = FMA_BUNDLE_IDENTIFIER;
+NSString * const kFMADarwinConfigChanged = FMA_DARWIN_CONFIG_CHANGED;
+NSString * const kFMADarwinEventPosted = FMA_DARWIN_EVENT_POSTED;
+NSString * const kFMADarwinTestNotify = FMA_DARWIN_TEST_NOTIFY;
+NSString * const kFMADarwinClearRawLogs = FMA_DARWIN_CLEAR_RAW_LOGS;
 
-NSString * const kFMATrackTypeDevice = @"findMyDevice";
-NSString * const kFMATrackTypeFriends = @"findMyFriends";
-NSString * const kFMATrackTypeGeneric = @"findMyGeneric";
+NSString * const kFMATrackTypeDevice = FMA_TRACK_TYPE_DEVICE;
+NSString * const kFMATrackTypeFriends = FMA_TRACK_TYPE_FRIENDS;
+NSString * const kFMATrackTypeGeneric = FMA_TRACK_TYPE_GENERIC;
 
 // Legacy fallback only: the engine now follows the Find My app's foreground/background state.
 // The fixed window is kept for the case where a foreground marker was seen but no usable state
@@ -64,14 +66,14 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
 + (instancetype)defaultConfig {
     FMAConfig *cfg = [[FMAConfig alloc] init];
-    cfg.notificationTitle = @"查岗提醒";
-    cfg.notificationSubtitle = @"";
-    cfg.notificationBody = @"检测到「{type}」正在获取你的位置（{time}）";
+    cfg.notificationTitle = FMA_DEFAULT_NOTIFICATION_TITLE;
+    cfg.notificationSubtitle = FMA_DEFAULT_NOTIFICATION_SUBTITLE;
+    cfg.notificationBody = FMA_DEFAULT_NOTIFICATION_BODY;
     cfg.useSeparateTemplates = NO;
-    cfg.deviceTitle = @"设备定位提醒";
-    cfg.deviceBody = @"检测到「查找」App 正在定位你的设备（{time}）";
-    cfg.friendsTitle = @"联系人定位提醒";
-    cfg.friendsBody = @"检测到「查找」App 正在通过联系人获取你的位置（{time}）";
+    cfg.deviceTitle = FMA_DEFAULT_DEVICE_TITLE;
+    cfg.deviceBody = FMA_DEFAULT_DEVICE_BODY;
+    cfg.friendsTitle = FMA_DEFAULT_FRIENDS_TITLE;
+    cfg.friendsBody = FMA_DEFAULT_FRIENDS_BODY;
     cfg.soundEnabled = YES;
     cfg.timeSensitive = YES;
     cfg.systemAlertFallback = NO;
@@ -137,17 +139,17 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     // Migrate the pre-1.0.3 default copy to the neutral "查找" App wording. Only exact legacy
     // defaults are touched, so user-customized templates are preserved.
-    if ([cfg.deviceTitle isEqualToString:@"查找设备定位提醒"]) {
-        cfg.deviceTitle = @"设备定位提醒";
+    if ([cfg.deviceTitle isEqualToString:FMA_LEGACY_DEVICE_TITLE]) {
+        cfg.deviceTitle = FMA_DEFAULT_DEVICE_TITLE;
     }
-    if ([cfg.deviceBody isEqualToString:@"检测到「查找我的 iPhone」正在定位你的设备（{time}）"]) {
-        cfg.deviceBody = @"检测到「查找」App 正在定位你的设备（{time}）";
+    if ([cfg.deviceBody isEqualToString:FMA_LEGACY_DEVICE_BODY]) {
+        cfg.deviceBody = FMA_DEFAULT_DEVICE_BODY;
     }
-    if ([cfg.friendsTitle isEqualToString:@"好友查岗提醒"]) {
-        cfg.friendsTitle = @"联系人定位提醒";
+    if ([cfg.friendsTitle isEqualToString:FMA_LEGACY_FRIENDS_TITLE]) {
+        cfg.friendsTitle = FMA_DEFAULT_FRIENDS_TITLE;
     }
-    if ([cfg.friendsBody isEqualToString:@"检测到「查找朋友」正在获取你的位置（{time}）"]) {
-        cfg.friendsBody = @"检测到「查找」App 正在通过联系人获取你的位置（{time}）";
+    if ([cfg.friendsBody isEqualToString:FMA_LEGACY_FRIENDS_BODY]) {
+        cfg.friendsBody = FMA_DEFAULT_FRIENDS_BODY;
     }
     return cfg;
 }
@@ -227,12 +229,12 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
 + (NSString *)displayNameForTrackType:(NSString *)trackType {
     if ([trackType isEqualToString:kFMATrackTypeDevice]) {
-        return @"查找设备";
+        return FMA_TRACK_DISPLAY_DEVICE;
     }
     if ([trackType isEqualToString:kFMATrackTypeFriends]) {
-        return @"查找联系人";
+        return FMA_TRACK_DISPLAY_FRIENDS;
     }
-    return @"查找位置";
+    return FMA_TRACK_DISPLAY_GENERIC;
 }
 
 static BOOL FMALowerStringContainsLiteral(NSString *haystackLower, NSString *literalLower) {

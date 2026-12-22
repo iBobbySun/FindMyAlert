@@ -51,6 +51,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)trimEventsIfNeeded;
 + (void)trimDaemonLogIfNeeded;
 
+/// Reads the captureUntil timestamp from the header line of a capture.jsonl file (0 if unavailable).
++ (NSTimeInterval)readCaptureUntilFromFile:(NSString *)path;
+
+/// Testing hooks: redirect file I/O away from the production state directory and shorten the
+/// raw-log flush timer interval. Pass nil / <= 0 to restore production defaults.
++ (void)setStateDirectoryOverride:(nullable NSString *)directory;
++ (void)setRawLogFlushIntervalForTesting:(NSTimeInterval)interval;
+
 @end
 
 NS_ASSUME_NONNULL_END

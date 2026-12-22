@@ -13,8 +13,8 @@ if ! command -v ldid >/dev/null 2>&1; then
     exit 1
 fi
 
-rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
+rm -rf "$DERIVED_DIR" "$STAGE_APP" "$BUILD_DIR/Payload"
 
 echo "==> [1/5] Building SwiftUI App ($APP_NAME, Release, arm64, iOS 15.0+)"
 xcodebuild -project "$ROOT_DIR/FindMyAlert.xcodeproj" \
@@ -72,6 +72,7 @@ ldid -S"$ROOT_DIR/RootHelper/entitlements.plist" "$STAGE_APP/FindMyAlertRootHelp
 
 echo "==> [5/5] Packaging $TIPA_PATH"
 rm -rf "$BUILD_DIR/Payload"
+rm -f "$TIPA_PATH"
 mkdir -p "$BUILD_DIR/Payload"
 cp -R "$STAGE_APP" "$BUILD_DIR/Payload/$APP_NAME.app"
 (cd "$BUILD_DIR" && zip -qr "$TIPA_PATH" Payload)

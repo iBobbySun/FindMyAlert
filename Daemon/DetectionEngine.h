@@ -10,6 +10,7 @@ FOUNDATION_EXPORT NSString * const kFMACapturePath;
 FOUNDATION_EXPORT NSString * const kFMADaemonPidPath;
 FOUNDATION_EXPORT NSString * const kFMADaemonLockPath;
 FOUNDATION_EXPORT NSString * const kFMADaemonStatusPath;
+FOUNDATION_EXPORT NSString * const kFMADaemonLogPath;
 
 FOUNDATION_EXPORT NSString * const kFMABundleIdentifier;
 FOUNDATION_EXPORT NSString * const kFMADarwinConfigChanged;

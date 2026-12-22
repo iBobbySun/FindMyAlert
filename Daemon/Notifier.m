@@ -106,8 +106,33 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
 static NSMutableArray<NSData *> *gFMARawLogBuffer = nil; // guarded by @synchronized([FMANotifier class])
 static NSDate *gFMARawLogFlushTime = nil;
 static dispatch_source_t gFMARawLogFlushTimer = nil; // guarded by @synchronized([FMANotifier class])
+static NSString *gFMAStateDirOverride = nil; // guarded by @synchronized([FMANotifier class])
 static const NSUInteger kFMARawLogFlushBatchSize = 32;
-static const NSTimeInterval kFMARawLogFlushIntervalSeconds = 5.0;
+static const NSTimeInterval kFMADefaultRawLogFlushIntervalSeconds = 5.0;
+static NSTimeInterval gFMARawLogFlushIntervalSeconds = 5.0;
+
+static NSString *FMAEffectivePath(NSString *defaultPath, NSString *filename) {
+    NSString *overrideDir = nil;
+    @synchronized ([FMANotifier class]) {
+        overrideDir = gFMAStateDirOverride;
+    }
+    if (overrideDir.length > 0) {
+        return [overrideDir stringByAppendingPathComponent:filename];
+    }
+    return defaultPath;
+}
+
+static NSString *FMAEventsPath(void) {
+    return FMAEffectivePath(kFMAEventsPath, @"events.jsonl");
+}
+
+static NSString *FMARawLogsPath(void) {
+    return FMAEffectivePath(kFMARawLogsPath, @"raw.jsonl");
+}
+
+static NSString *FMADaemonLogPath(void) {
+    return FMAEffectivePath(kFMADaemonLogPath, @"daemon.log");
+}
 
 static void FMACancelRawLogFlushTimerLocked(void) {
     if (gFMARawLogFlushTimer) {
@@ -118,9 +143,13 @@ static void FMACancelRawLogFlushTimerLocked(void) {
 
 static void FMAArmRawLogFlushTimerLocked(void) {
     if (gFMARawLogFlushTimer) return;
+    NSTimeInterval interval = gFMARawLogFlushIntervalSeconds > 0
+        ? gFMARawLogFlushIntervalSeconds
+        : kFMADefaultRawLogFlushIntervalSeconds;
+    uint64_t leewayNs = (uint64_t)(MIN(0.5, interval * 0.2) * NSEC_PER_SEC);
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, FMARawLogFlushQueue());
-    dispatch_time_t fireAt = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kFMARawLogFlushIntervalSeconds * NSEC_PER_SEC));
-    dispatch_source_set_timer(timer, fireAt, DISPATCH_TIME_FOREVER, (uint64_t)(0.5 * NSEC_PER_SEC));
+    dispatch_time_t fireAt = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC));
+    dispatch_source_set_timer(timer, fireAt, DISPATCH_TIME_FOREVER, leewayNs);
     dispatch_source_set_event_handler(timer, ^{
         [FMANotifier flushRawLogs];
     });
@@ -264,7 +293,7 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
             if (config.soundEnabled) {
                 content.sound = [UNNotificationSound defaultSound];
             }
-            if (@available(iOS 15.0, *)) {
+            if (@available(iOS 15.0, macOS 12.0, *)) {
                 content.interruptionLevel = config.timeSensitive
                     ? UNNotificationInterruptionLevelTimeSensitive
                     : UNNotificationInterruptionLevelActive;
@@ -356,7 +385,7 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         @"deliveryError": deliveryResult[@"error"] ?: @""
     };
     @synchronized (FMAEventsIOLock()) {
-        FMAAppendJSONLine(kFMAEventsPath, record);
+        FMAAppendJSONLine(FMAEventsPath(), record);
     }
     [self postDarwinNotification:kFMADarwinEventPosted];
 }
@@ -388,9 +417,12 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
             gFMARawLogBuffer = [NSMutableArray array];
         }
         [gFMARawLogBuffer addObject:line];
+        NSTimeInterval interval = gFMARawLogFlushIntervalSeconds > 0
+            ? gFMARawLogFlushIntervalSeconds
+            : kFMADefaultRawLogFlushIntervalSeconds;
         flushNow = (gFMARawLogBuffer.count >= kFMARawLogFlushBatchSize) ||
                    (gFMARawLogFlushTime == nil) ||
-                   ([[NSDate date] timeIntervalSinceDate:gFMARawLogFlushTime] >= kFMARawLogFlushIntervalSeconds);
+                   ([[NSDate date] timeIntervalSinceDate:gFMARawLogFlushTime] >= interval);
         if (!flushNow) {
             FMAArmRawLogFlushTimerLocked();
         }
@@ -417,7 +449,7 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         for (NSData *line in pending) {
             [data appendData:line];
         }
-        FMAAppendData(kFMARawLogsPath, data);
+        FMAAppendData(FMARawLogsPath(), data);
     }
 }
 
@@ -432,26 +464,27 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
 + (void)clearRawLogsOnDisk {
     @synchronized (FMARawLogIOLock()) {
         [self discardRawLogBuffer];
-        [@"" writeToFile:kFMARawLogsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        FMAEnsureFileAppReadable(kFMARawLogsPath);
+        NSString *rawPath = FMARawLogsPath();
+        [@"" writeToFile:rawPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        FMAEnsureFileAppReadable(rawPath);
     }
 }
 
 + (void)trimRawLogsIfNeeded {
     @synchronized (FMARawLogIOLock()) {
         [self flushRawLogs];
-        FMATrimJSONLinesFileBySize(kFMARawLogsPath, 128 * 1024, 64 * 1024);
+        FMATrimJSONLinesFileBySize(FMARawLogsPath(), 128 * 1024, 64 * 1024);
     }
 }
 
 + (void)trimEventsIfNeeded {
     @synchronized (FMAEventsIOLock()) {
-        FMATrimJSONLinesFileBySize(kFMAEventsPath, 1024 * 1024, 512 * 1024);
+        FMATrimJSONLinesFileBySize(FMAEventsPath(), 1024 * 1024, 512 * 1024);
     }
 }
 
 + (void)trimDaemonLogIfNeeded {
-    NSString *logPath = [kFMAStateDir stringByAppendingPathComponent:@"daemon.log"];
+    NSString *logPath = FMADaemonLogPath();
     struct stat st;
     if (stat(logPath.UTF8String, &st) != 0) return;
     static const off_t kMaxBytes = 512 * 1024;
@@ -502,6 +535,50 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         fchmod(fd, 0600);
     }
     close(fd);
+}
+
++ (NSTimeInterval)readCaptureUntilFromFile:(NSString *)path {
+    if (path.length == 0) return 0;
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return 0;
+    NSData *chunk = nil;
+    @try {
+        chunk = [fh readDataOfLength:8192];
+    } @catch (NSException *ex) {
+        chunk = nil;
+    } @finally {
+        [fh closeFile];
+    }
+    if (chunk.length == 0) return 0;
+    const uint8_t *bytes = (const uint8_t *)chunk.bytes;
+    NSUInteger lineLen = 0;
+    while (lineLen < chunk.length && bytes[lineLen] != '\n') {
+        lineLen += 1;
+    }
+    if (lineLen == 0) return 0;
+    NSData *firstLine = [chunk subdataWithRange:NSMakeRange(0, lineLen)];
+    id parsed = [NSJSONSerialization JSONObjectWithData:firstLine options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) return 0;
+    NSDictionary *header = (NSDictionary *)parsed;
+    if (![header[@"type"] isEqualToString:@"header"]) return 0;
+    id untilVal = header[@"captureUntil"];
+    if ([untilVal isKindOfClass:[NSNumber class]]) {
+        NSTimeInterval v = [(NSNumber *)untilVal doubleValue];
+        return v > 0 ? v : 0;
+    }
+    return 0;
+}
+
++ (void)setStateDirectoryOverride:(nullable NSString *)directory {
+    @synchronized (self) {
+        gFMAStateDirOverride = [directory copy];
+    }
+}
+
++ (void)setRawLogFlushIntervalForTesting:(NSTimeInterval)interval {
+    @synchronized (self) {
+        gFMARawLogFlushIntervalSeconds = (interval > 0) ? interval : kFMADefaultRawLogFlushIntervalSeconds;
+    }
 }
 
 @end
