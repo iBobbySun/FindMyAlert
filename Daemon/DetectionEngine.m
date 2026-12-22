@@ -8,12 +8,14 @@ NSString * const kFMAEventsPath = @"/var/mobile/Library/Preferences/FindMyAlert/
 NSString * const kFMARawLogsPath = @"/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl";
 NSString * const kFMACapturePath = @"/var/mobile/Library/Preferences/FindMyAlert/capture.jsonl";
 NSString * const kFMADaemonPidPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.pid";
+NSString * const kFMADaemonLockPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.lock";
 NSString * const kFMADaemonStatusPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json";
 
 NSString * const kFMABundleIdentifier = @"com.findmyalert.app";
 NSString * const kFMADarwinConfigChanged = @"com.findmyalert.app.configChanged";
 NSString * const kFMADarwinEventPosted = @"com.findmyalert.app.event";
 NSString * const kFMADarwinTestNotify = @"com.findmyalert.app.testNotify";
+NSString * const kFMADarwinClearRawLogs = @"com.findmyalert.app.clearRawLogs";
 
 NSString * const kFMATrackTypeDevice = @"findMyDevice";
 NSString * const kFMATrackTypeFriends = @"findMyFriends";
@@ -342,7 +344,10 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         @"offlinefinding", @"crowdsourced", @"accessory", @"ba_", @"advertisement",
         @"active transactions", @"got ba status", @"cleaning up", @"keep-alive-on-dirty"
     ];
-    BOOL isInternalLocationCallback = isFindMyDaemon &&
+    // Internal CoreLocation / defaults / extensions bookkeeping is dropped by default so routine
+    // callbacks (such as readLostModeAccessoriesList under extensions) do not trigger false alerts;
+    // user-configured extraKeywords still win over this filter.
+    BOOL isInternalLocationCallback = isFindMyDaemon && !hasExtraKeyword &&
         ([subLower hasPrefix:@"com.apple.locationd"] ||
          [subLower hasPrefix:@"com.apple.locationsupport"] ||
          [subLower hasPrefix:@"com.apple.defaults"] ||
@@ -433,6 +438,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     }
 
     BOOL hitSignalBStrong = NO;
+    BOOL hitBuiltInDeviceStrong = NO;
     BOOL hitSignalBModerate = NO;
     BOOL hitSecureLocationsStart = NO;
     NSString *eventTrackType = kFMATrackTypeGeneric;
@@ -456,15 +462,22 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
                     hitSignalBStrong = YES;
                     hitSecureLocationsStart = YES;
                     summary = @"findmydeviced 启动联系人位置监控";
+                } else if (hasExtraKeyword) {
+                    hitSignalBStrong = YES;
+                    summary = @"findmydeviced 命中自定义关键词";
                 }
             } else {
                 eventTrackType = kFMATrackTypeDevice;
                 // Device alerts require an explicit locate/command keyword. Internal location
                 // bookkeeping (defaults lookups, CLLocation callbacks, "Handling push...") also
                 // contains words like "location"/"command" and must not trigger by itself.
-                if ([FMADetectionEngine string:msgLower containsAny:deviceStrongKeywords] || hasExtraKeyword) {
+                BOOL matchedDeviceStrong = [FMADetectionEngine string:msgLower containsAny:deviceStrongKeywords];
+                if (matchedDeviceStrong || hasExtraKeyword) {
                     hitSignalBStrong = YES;
-                    summary = @"findmydeviced 执行远程定位指令";
+                    hitBuiltInDeviceStrong = matchedDeviceStrong;
+                    summary = matchedDeviceStrong
+                        ? @"findmydeviced 执行远程定位指令"
+                        : @"findmydeviced 命中自定义关键词";
                 }
             }
         }
@@ -567,9 +580,10 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
 
     // A remote locate command originates from the server; opening the local Find My app does not
     // produce one. Such evidence must bypass self-open suppression, otherwise a command that
-    // arrives just after the user opens Find My is silently lost.
+    // arrives just after the user opens Find My is silently lost. User-supplied extraKeywords may
+    // match local routine lines and must still respect self-open suppression.
     BOOL remoteCommandEvidence = secureStartCorrelated ||
-        (hitSignalBStrong && [procLower isEqualToString:@"findmydeviced"]);
+        (hitBuiltInDeviceStrong && [procLower isEqualToString:@"findmydeviced"]);
 
     if (shouldTrigger && self.config.ignoreSelfFindMy) {
         BOOL suppressForSelfOpen = NO;

@@ -27,11 +27,11 @@ typedef void (^FMARawLogEventCallback)(NSString *process,
 
 /// YES once the current stream has delivered at least one event. A stream that activated but
 /// never delivers anything is not considered active.
-@property (nonatomic, assign, readonly) BOOL isActive;
+@property (atomic, assign, readonly) BOOL isActive;
 /// Number of events received through the live stream since it was (re)started.
-@property (nonatomic, assign, readonly) uint64_t receivedEventCount;
+@property (atomic, assign, readonly) uint64_t receivedEventCount;
 /// Number of events the system reported as dropped since it was (re)started.
-@property (nonatomic, assign, readonly) uint64_t droppedEventCount;
+@property (atomic, assign, readonly) uint64_t droppedEventCount;
 
 - (instancetype)initWithIncludeDebugLogs:(BOOL)includeDebugLogs
                            eventCallback:(FMALogEventCallback)eventCallback

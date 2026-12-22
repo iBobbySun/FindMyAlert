@@ -10,6 +10,19 @@ NS_ASSUME_NONNULL_BEGIN
                                           body:(NSString *)body
                                         config:(FMAConfig *)config;
 
++ (NSDictionary *)deliverNotificationWithTitle:(NSString *)title
+                                      subtitle:(NSString *)subtitle
+                                          body:(NSString *)body
+                                        config:(FMAConfig *)config
+                           suppressSystemAlert:(BOOL)suppressSystemAlert;
+
+/// Presents the CFUserNotification fallback alert synchronously until dismissed or timed out.
++ (void)showSystemAlertFallbackSyncTitle:(NSString *)title body:(NSString *)body;
+
+/// Truncates a string to at most `maxLength` UTF-16 code units without splitting surrogate pairs
+/// or composed character sequences, appending "…" when truncated.
++ (NSString *)truncateString:(nullable NSString *)message maxLength:(NSUInteger)maxLength;
+
 + (void)postDarwinNotification:(NSString *)name;
 
 + (void)appendEventRecord:(FMADetectionResult *)result
@@ -27,6 +40,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Writes buffered raw log lines to disk. Called by the periodic maintenance, before trimming,
 /// and on shutdown.
 + (void)flushRawLogs;
+
+/// Drops any buffered raw log lines without writing them to disk.
++ (void)discardRawLogBuffer;
+
+/// Discards buffered raw log lines and truncates raw.jsonl on disk.
++ (void)clearRawLogsOnDisk;
 
 + (void)trimRawLogsIfNeeded;
 + (void)trimEventsIfNeeded;
