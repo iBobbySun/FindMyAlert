@@ -235,6 +235,124 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     return @"查找位置";
 }
 
+static BOOL FMALowerStringContainsLiteral(NSString *haystackLower, NSString *literalLower) {
+    if (haystackLower.length == 0 || literalLower.length == 0) return NO;
+    return [haystackLower rangeOfString:literalLower options:NSLiteralSearch].location != NSNotFound;
+}
+
+static BOOL FMALowerStringContainsAny(NSString *haystackLower, NSArray<NSString *> *lowerNeedles) {
+    if (haystackLower.length == 0) return NO;
+    for (NSString *needle in lowerNeedles) {
+        if (needle.length > 0 && [haystackLower rangeOfString:needle options:NSLiteralSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSArray<NSString *> *FMABackgroundTransitionKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[
+            @"didenterbackground",
+            @"setting process visibility to: background",
+            @"setting process visibility to: unknown"
+        ];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMAForegroundTransitionKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[
+            @"willenterforeground",
+            @"didbecomeactive",
+            @"setting process visibility to: foreground",
+            @"workspace assertion state did change: foreground",
+            @"activating foreground application"
+        ];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMADeviceStrongKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[
+            @"locatecommand", @"fmdlocate", @"fmdcommandhandlerlocate", @"startlocating",
+            @"handleincomingmessage",
+            @"didreceivemessagefortopic", @"pushmessage", @"sendcurrentlocation",
+            @"playsound", @"lostmode", @"remotelocate", @"fetchlocation"
+        ];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMAFriendsStrongKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[
+            @"didreceivemessagefortopic", @"handlepush", @"refreshlocation",
+            @"publishlocation", @"sendlocation", @"fetchlocation", @"locationrequest",
+            @"startlocating", @"offerlocation", @"fmfserver", @"locaterequest"
+        ];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMAAllStrongKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableOrderedSet<NSString *> *merged = [NSMutableOrderedSet orderedSetWithArray:FMADeviceStrongKeywords()];
+        [merged addObjectsFromArray:FMAFriendsStrongKeywords()];
+        keywords = [merged.array copy];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMANoiseKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[
+            @"heartbeat", @"keyroll", @"spbeacon", @"beaconing", @"airtag",
+            @"bluetooth", @"btle", @"battery", @"cleanup", @"expire",
+            @"offlinefinding", @"crowdsourced", @"accessory", @"ba_", @"advertisement",
+            @"active transactions", @"got ba status", @"cleaning up", @"keep-alive-on-dirty"
+        ];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMAPushReceiptKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[
+            @"received aps message", @"received message for topic",
+            @"didreceivemessagefortopic", @"aps message on topic",
+            @"pushmessage", @"handlepush",
+            @"apsxpcdelivermessageevent", @"created apsincomingmessage"
+        ];
+    });
+    return keywords;
+}
+
+static NSArray<NSString *> *FMAModerateKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[@"locate", @"location", @"startupdatinglocation"];
+    });
+    return keywords;
+}
+
 + (BOOL)string:(NSString *)haystack containsAny:(NSArray<NSString *> *)needles {
     if (haystack.length == 0) return NO;
     for (NSString *needle in needles) {
@@ -255,99 +373,77 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         self.lastDropReason = @"invalid-process";
         return nil;
     }
-    NSDate *now = timestamp ?: [NSDate date];
-    NSString *procLower = process.lowercaseString;
-    NSString *subLower = (subsystem ?: @"").lowercaseString;
-    NSString *catLower = (category ?: @"").lowercaseString;
-    NSString *msg = message ?: @"";
-    NSString *msgLower = msg.lowercaseString;
-    NSString *combinedLower = [NSString stringWithFormat:@"%@ %@ %@", subLower, catLower, msgLower];
 
-    // Precise lifecycle phrases. A raw "background" / "foreground" substring is too broad here:
-    // SpringBoard logs things like "Shared Background Assertion 2 for com.apple.findmy" and the
-    // Find My app logs routine networking lines that mention these words without a transition.
-    // Real-device captures (iOS 15.4) show the Find My app going to the background as
-    // "Setting process visibility to: Unknown" (not "Background"), so both end the self-open state.
-    BOOL hasBackgroundTransition = [FMADetectionEngine string:combinedLower containsAny:@[
-        @"didenterbackground", @"setting process visibility to: background",
-        @"setting process visibility to: unknown"
-    ]];
-    // SpringBoard also logs assertion releases that mention "ForegroundFocal" with
-    // acquireAssertion = NO; those end the foreground assertion and must not be treated as a
-    // foreground transition. Excluding the release form is safer than requiring = YES because
-    // real-device lines may omit the acquireAssertion suffix entirely.
-    BOOL isAssertionRelease = ([combinedLower containsString:@"acquireassertion = no"] ||
-                               [combinedLower containsString:@"acquireassertion=no"]);
-    BOOL hasForegroundTransition = !isAssertionRelease &&
-        [FMADetectionEngine string:combinedLower containsAny:@[
-            @"willenterforeground", @"didbecomeactive",
-            @"setting process visibility to: foreground",
-            @"workspace assertion state did change: foreground",
-            @"activating foreground application"
-        ]];
+    BOOL isSpringBoardOrRbd = ([process caseInsensitiveCompare:@"SpringBoard"] == NSOrderedSame ||
+                               [process caseInsensitiveCompare:@"runningboardd"] == NSOrderedSame);
+    BOOL isFindMyDeviced = (!isSpringBoardOrRbd &&
+                            [process caseInsensitiveCompare:@"findmydeviced"] == NSOrderedSame);
+    BOOL isFmfd = (!isSpringBoardOrRbd && !isFindMyDeviced &&
+                   [process caseInsensitiveCompare:@"fmfd"] == NSOrderedSame);
+    BOOL isFindMyLocateAgent = (!isSpringBoardOrRbd && !isFindMyDeviced && !isFmfd &&
+                                [process caseInsensitiveCompare:@"findmylocateagent"] == NSOrderedSame);
+    BOOL isFindMyDaemon = (isFindMyDeviced || isFmfd || isFindMyLocateAgent);
+
+    if (!isSpringBoardOrRbd && !isFindMyDaemon) {
+        self.lastDropReason = @"unwatched-process";
+        return nil;
+    }
+
+    NSDate *now = timestamp ?: [NSDate date];
+    NSString *subLower = subsystem.length > 0 ? subsystem.lowercaseString : @"";
+    NSString *catLower = category.length > 0 ? category.lowercaseString : @"";
+    NSString *msg = message ?: @"";
+    NSString *msgLower = msg.length > 0 ? msg.lowercaseString : @"";
 
     // Self-open FindMy state. The Find My app process itself is not subscribed (its lifecycle is
     // covered by SpringBoard's com.apple.FrontBoard lines); only SpringBoard / runningboardd
     // lines that mention the app can change the state. A fixed "opened N seconds ago" window
     // could not tell "still open" from "opened recently", so explicit transitions are tracked
     // instead; routine lines that mention the app do not change the state.
-    if (([procLower isEqualToString:@"springboard"] || [procLower isEqualToString:@"runningboardd"]) &&
-        [combinedLower containsString:@"com.apple.findmy"]) {
-        if (hasBackgroundTransition) {
-            self.selfFindMyForeground = NO;
-            self.lastSelfFindMyBackgroundTime = now;
-            self.lastDropReason = @"self-background-marker";
-            return nil;
+    if (isSpringBoardOrRbd) {
+        if (FMALowerStringContainsLiteral(msgLower, @"com.apple.findmy") ||
+            FMALowerStringContainsLiteral(subLower, @"com.apple.findmy") ||
+            FMALowerStringContainsLiteral(catLower, @"com.apple.findmy")) {
+            NSString *combinedLower = [NSString stringWithFormat:@"%@ %@ %@", subLower, catLower, msgLower];
+            // Precise lifecycle phrases. A raw "background" / "foreground" substring is too broad here:
+            // SpringBoard logs things like "Shared Background Assertion 2 for com.apple.findmy" and the
+            // Find My app logs routine networking lines that mention these words without a transition.
+            // Real-device captures (iOS 15.4) show the Find My app going to the background as
+            // "Setting process visibility to: Unknown" (not "Background"), so both end the self-open state.
+            if (FMALowerStringContainsAny(combinedLower, FMABackgroundTransitionKeywords())) {
+                self.selfFindMyForeground = NO;
+                self.lastSelfFindMyBackgroundTime = now;
+                self.lastDropReason = @"self-background-marker";
+                return nil;
+            }
+            // SpringBoard also logs assertion releases that mention "ForegroundFocal" with
+            // acquireAssertion = NO; those end the foreground assertion and must not be treated as a
+            // foreground transition. Excluding the release form is safer than requiring = YES because
+            // real-device lines may omit the acquireAssertion suffix entirely.
+            BOOL isAssertionRelease = (FMALowerStringContainsLiteral(combinedLower, @"acquireassertion = no") ||
+                                       FMALowerStringContainsLiteral(combinedLower, @"acquireassertion=no"));
+            if (!isAssertionRelease && FMALowerStringContainsAny(combinedLower, FMAForegroundTransitionKeywords())) {
+                self.selfFindMyForeground = YES;
+                self.lastSelfFindMyForegroundTime = now;
+                self.lastSelfFindMyOpenTime = now;
+                self.lastDropReason = @"self-open-marker";
+                return nil;
+            }
+            // A com.apple.findmy line without a lifecycle verb (socket shutdown, assertions) is not
+            // a state change; drop as an unwatched process.
         }
-        if (hasForegroundTransition) {
-            self.selfFindMyForeground = YES;
-            self.lastSelfFindMyForegroundTime = now;
-            self.lastSelfFindMyOpenTime = now;
-            self.lastDropReason = @"self-open-marker";
-            return nil;
-        }
-        // A com.apple.findmy line without a lifecycle verb (socket shutdown, assertions) is not
-        // a state change; let it fall through and be dropped as an unwatched process.
-    }
-
-    BOOL isFindMyDaemon = ([procLower isEqualToString:@"findmydeviced"] ||
-                           [procLower isEqualToString:@"fmfd"] ||
-                           [procLower isEqualToString:@"findmylocateagent"]);
-
-    if (!isFindMyDaemon) {
         self.lastDropReason = @"unwatched-process";
         return nil;
     }
 
-    // Explicit strong remote locate commands bypass benign noise filtering
-    NSArray<NSString *> *deviceStrongKeywords = @[
-        @"locatecommand", @"fmdlocate", @"fmdcommandhandlerlocate", @"startlocating",
-        @"handleincomingmessage",
-        @"didreceivemessagefortopic", @"pushmessage", @"sendcurrentlocation",
-        @"playsound", @"lostmode", @"remotelocate", @"fetchlocation"
-    ];
-    NSArray<NSString *> *friendsStrongKeywords = @[
-        @"didreceivemessagefortopic", @"handlepush", @"refreshlocation",
-        @"publishlocation", @"sendlocation", @"fetchlocation", @"locationrequest",
-        @"startlocating", @"offerlocation", @"fmfserver", @"locaterequest"
-    ];
-    NSArray<NSString *> *allStrongKeywords = [deviceStrongKeywords arrayByAddingObjectsFromArray:friendsStrongKeywords];
-
-    BOOL hasExplicitStrong = [FMADetectionEngine string:msgLower containsAny:allStrongKeywords];
     BOOL hasExtraKeyword = (self.config.extraKeywords.count > 0 &&
                             [FMADetectionEngine string:msgLower containsAny:self.config.extraKeywords]);
 
-    // Noise filtering for routine background heartbeats / AirTag beaconing
-    NSArray<NSString *> *noiseKeywords = @[
-        @"heartbeat", @"keyroll", @"spbeacon", @"beaconing", @"airtag",
-        @"bluetooth", @"btle", @"battery", @"cleanup", @"expire",
-        @"offlinefinding", @"crowdsourced", @"accessory", @"ba_", @"advertisement",
-        @"active transactions", @"got ba status", @"cleaning up", @"keep-alive-on-dirty"
-    ];
     // Internal CoreLocation / defaults / extensions bookkeeping is dropped by default so routine
     // callbacks (such as readLostModeAccessoriesList under extensions) do not trigger false alerts;
-    // user-configured extraKeywords still win over this filter.
-    BOOL isInternalLocationCallback = isFindMyDaemon && !hasExtraKeyword &&
+    // user-configured extraKeywords still win over this filter. Checked before the strong-keyword
+    // scan so routine locationd/CLConnection chatter exits cheaply.
+    BOOL isInternalLocationCallback = !hasExtraKeyword &&
         ([subLower hasPrefix:@"com.apple.locationd"] ||
          [subLower hasPrefix:@"com.apple.locationsupport"] ||
          [subLower hasPrefix:@"com.apple.defaults"] ||
@@ -355,16 +451,24 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
          [catLower isEqualToString:@"extensions"] ||
          [msgLower hasPrefix:@"cl:"] ||
          [msgLower hasPrefix:@"clconnection"] ||
-         [msgLower containsString:@"cllocationmanager"] ||
-         [msgLower containsString:@"clconnection::"] ||
-         [msgLower containsString:@"fmgeolocatable"] ||
-         [msgLower containsString:@"unhandled location type"] ||
-         [msgLower containsString:@"received location with position type"]);
+         FMALowerStringContainsLiteral(msgLower, @"cllocationmanager") ||
+         FMALowerStringContainsLiteral(msgLower, @"clconnection::") ||
+         FMALowerStringContainsLiteral(msgLower, @"fmgeolocatable") ||
+         FMALowerStringContainsLiteral(msgLower, @"unhandled location type") ||
+         FMALowerStringContainsLiteral(msgLower, @"received location with position type"));
+    if (isInternalLocationCallback) {
+        self.lastDropReason = @"noise";
+        return nil;
+    }
+
+    // Explicit strong remote locate commands bypass benign noise filtering
+    BOOL hasExplicitStrong = FMALowerStringContainsAny(msgLower, FMAAllStrongKeywords());
+
     // Find My daemons emit a steady stream of system bookkeeping under networking, biometry,
     // XPC activity, container and security subsystems. Real-device captures (8 minutes idle)
     // showed these never carry a locate signal while filling the "recent relevant logs" view;
     // explicit strong keywords and user extra keywords still win over this filter.
-    BOOL isSystemBookkeeping = isFindMyDaemon && !hasExplicitStrong && !hasExtraKeyword &&
+    BOOL isSystemBookkeeping = !hasExplicitStrong && !hasExtraKeyword &&
         ([subLower hasPrefix:@"com.apple.network"] ||
          [subLower hasPrefix:@"com.apple.biometrickit"] ||
          [subLower hasPrefix:@"com.apple.xpc.activity"] ||
@@ -372,52 +476,48 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
          [subLower hasPrefix:@"com.apple.containermanager"] ||
          [subLower hasPrefix:@"com.apple.securityd"] ||
          [subLower hasPrefix:@"com.apple.iokit"]);
-    BOOL isNoisyRoutine = isInternalLocationCallback || isSystemBookkeeping ||
-                          (!hasExplicitStrong && !hasExtraKeyword &&
-                           [FMADetectionEngine string:combinedLower containsAny:noiseKeywords]);
-
-    // Determine whether this log line is relevant enough for Raw Log display
-    BOOL relevantRaw = (isFindMyDaemon && !isNoisyRoutine);
-
-    if (isNoisyRoutine) {
+    if (isSystemBookkeeping) {
         self.lastDropReason = @"noise";
         return nil;
     }
 
-    NSString *formattedLine = [NSString stringWithFormat:@"[%@] %@", process, msg];
+    // Noise filtering for routine background heartbeats / AirTag beaconing
+    if (!hasExplicitStrong && !hasExtraKeyword) {
+        NSArray<NSString *> *noiseKeywords = FMANoiseKeywords();
+        if (FMALowerStringContainsAny(msgLower, noiseKeywords) ||
+            FMALowerStringContainsAny(subLower, noiseKeywords) ||
+            FMALowerStringContainsAny(catLower, noiseKeywords)) {
+            self.lastDropReason = @"noise";
+            return nil;
+        }
+    }
+
+    // Determine whether this log line is relevant enough for Raw Log display
+    BOOL relevantRaw = YES;
 
     // FMCore emits extra APS activity lines alongside the real APS receipt. They are not
     // locate signals; dropping them also prevents them from overwriting the more specific
     // Secure Locations push type recorded a few milliseconds earlier.
-    BOOL isApsHandlingNoise = isFindMyDaemon &&
-        ([msgLower containsString:@"aps message received"] ||
-         [msgLower containsString:@"push message received"] ||
-         [msgLower containsString:@"handling push without intent"] ||
-         [msgLower containsString:@"checking for a handler"] ||
-         [msgLower containsString:@"found delegate with matching topic"]);
+    BOOL isApsHandlingNoise =
+        (FMALowerStringContainsLiteral(msgLower, @"aps message received") ||
+         FMALowerStringContainsLiteral(msgLower, @"push message received") ||
+         FMALowerStringContainsLiteral(msgLower, @"handling push without intent") ||
+         FMALowerStringContainsLiteral(msgLower, @"checking for a handler") ||
+         FMALowerStringContainsLiteral(msgLower, @"found delegate with matching topic"));
     if (isApsHandlingNoise) {
         self.lastDropReason = @"aps-noise";
         return nil;
     }
 
+    NSString *formattedLine = [NSString stringWithFormat:@"[%@] %@", process, msg];
+
     // APS delivery callbacks are push evidence only. They arrive for every Find My push and
     // must not fire a device alert by themselves; the follow-up locate / Secure Locations log
     // decides whether this is a device lookup or a contact lookup.
-    NSArray<NSString *> *pushReceiptKeywords = @[
-        @"received aps message", @"received message for topic",
-        @"didreceivemessagefortopic", @"aps message on topic",
-        @"pushmessage", @"handlepush",
-        @"apsxpcdelivermessageevent", @"created apsincomingmessage"
-    ];
-    BOOL isPushReceiptLog = isFindMyDaemon &&
-        [FMADetectionEngine string:msgLower containsAny:pushReceiptKeywords];
-    BOOL isApsdDeliveryLog = isFindMyDaemon &&
-        ([subLower hasPrefix:@"com.apple.apsd"] ||
-         [msgLower containsString:@"apsxpcdelivermessageevent"] ||
-         [msgLower containsString:@"created apsincomingmessage"]);
-    BOOL isPushOnlyLog = isPushReceiptLog || isApsdDeliveryLog;
+    BOOL isPushReceiptLog = FMALowerStringContainsAny(msgLower, FMAPushReceiptKeywords());
+    BOOL isPushOnlyLog = isPushReceiptLog || [subLower hasPrefix:@"com.apple.apsd"];
     if (isPushOnlyLog) {
-        NSString *pushType = [procLower isEqualToString:@"findmydeviced"]
+        NSString *pushType = isFindMyDeviced
             ? kFMATrackTypeDevice
             : kFMATrackTypeFriends;
         self.lastPushTime = now;
@@ -425,15 +525,17 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
         self.lastPushLine = formattedLine;
     }
 
-    BOOL isSecureLocationsEvent = ([procLower isEqualToString:@"findmydeviced"] &&
-        ([combinedLower containsString:@"securelocation"] ||
-         [msgLower containsString:@"startlocationmonitoring"] ||
-         [msgLower containsString:@"received location command push"] ||
-         [msgLower containsString:@"received location payload push"]));
+    BOOL isSecureLocationsEvent = (isFindMyDeviced &&
+        (FMALowerStringContainsLiteral(msgLower, @"securelocation") ||
+         FMALowerStringContainsLiteral(subLower, @"securelocation") ||
+         FMALowerStringContainsLiteral(catLower, @"securelocation") ||
+         FMALowerStringContainsLiteral(msgLower, @"startlocationmonitoring") ||
+         FMALowerStringContainsLiteral(msgLower, @"received location command push") ||
+         FMALowerStringContainsLiteral(msgLower, @"received location payload push")));
 
     // fmfd logs "Added client session" when the local Find My app connects. The refresh that
     // follows belongs to the app's own UI refresh, not to a remote locate request.
-    if ([procLower isEqualToString:@"fmfd"] && [msgLower containsString:@"added client session"]) {
+    if (isFmfd && FMALowerStringContainsLiteral(msgLower, @"added client session")) {
         self.lastFMFLocalClientSessionTime = now;
     }
 
@@ -445,20 +547,20 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     NSString *summary = @"";
 
     // Signal: Find My daemon locating activity
-    if ([procLower isEqualToString:@"findmydeviced"]) {
+    if (isFindMyDeviced) {
         if (!isPushOnlyLog) {
             if (isSecureLocationsEvent) {
                 // iOS 15.4 routes Find My "People / 联系人" requests through findmydeviced's
                 // Secure Locations path instead of fmfd. Classify those logs as a contact lookup.
                 eventTrackType = kFMATrackTypeFriends;
-                if ([msgLower containsString:@"received location command push"] ||
-                    [msgLower containsString:@"received location payload push"]) {
+                if (FMALowerStringContainsLiteral(msgLower, @"received location command push") ||
+                    FMALowerStringContainsLiteral(msgLower, @"received location payload push")) {
                     self.lastPushTime = now;
                     self.lastPushType = kFMATrackTypeFriends;
                     self.lastPushLine = formattedLine;
                     self.lastSecureLocationsCommandTime = now;
                 }
-                if ([msgLower containsString:@"startlocationmonitoring"]) {
+                if (FMALowerStringContainsLiteral(msgLower, @"startlocationmonitoring")) {
                     hitSignalBStrong = YES;
                     hitSecureLocationsStart = YES;
                     summary = @"findmydeviced 启动联系人位置监控";
@@ -471,7 +573,8 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
                 // Device alerts require an explicit locate/command keyword. Internal location
                 // bookkeeping (defaults lookups, CLLocation callbacks, "Handling push...") also
                 // contains words like "location"/"command" and must not trigger by itself.
-                BOOL matchedDeviceStrong = [FMADetectionEngine string:msgLower containsAny:deviceStrongKeywords];
+                BOOL matchedDeviceStrong = hasExplicitStrong &&
+                    FMALowerStringContainsAny(msgLower, FMADeviceStrongKeywords());
                 if (matchedDeviceStrong || hasExtraKeyword) {
                     hitSignalBStrong = YES;
                     hitBuiltInDeviceStrong = matchedDeviceStrong;
@@ -481,20 +584,21 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
                 }
             }
         }
-    } else if ([procLower isEqualToString:@"fmfd"] || [procLower isEqualToString:@"findmylocateagent"]) {
+    } else if (isFmfd || isFindMyLocateAgent) {
         if (!isPushOnlyLog) {
             eventTrackType = kFMATrackTypeFriends;
             // Only location activity counts as a moderate signal: refresh / push / command
             // describe message bookkeeping and fired on nearly every fmfd line.
-            NSArray<NSString *> *moderateKeywords = @[@"locate", @"location", @"startupdatinglocation"];
             BOOL hasRecentLocalClientSession = (self.lastFMFLocalClientSessionTime != nil &&
                                                 [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] >= 0 &&
                                                 [now timeIntervalSinceDate:self.lastFMFLocalClientSessionTime] <= 3.0);
-            if ([FMADetectionEngine string:msgLower containsAny:friendsStrongKeywords] || hasExtraKeyword) {
+            BOOL matchedFriendsStrong = hasExplicitStrong &&
+                FMALowerStringContainsAny(msgLower, FMAFriendsStrongKeywords());
+            if (matchedFriendsStrong || hasExtraKeyword) {
                 hitSignalBStrong = YES;
                 summary = [NSString stringWithFormat:@"%@ 响应位置共享查询", process];
             } else if (!hasRecentLocalClientSession &&
-                       [FMADetectionEngine string:msgLower containsAny:moderateKeywords]) {
+                       FMALowerStringContainsAny(msgLower, FMAModerateKeywords())) {
                 hitSignalBModerate = YES;
                 summary = [NSString stringWithFormat:@"%@ 定位活动", process];
             }
@@ -583,7 +687,7 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     // arrives just after the user opens Find My is silently lost. User-supplied extraKeywords may
     // match local routine lines and must still respect self-open suppression.
     BOOL remoteCommandEvidence = secureStartCorrelated ||
-        (hitBuiltInDeviceStrong && [procLower isEqualToString:@"findmydeviced"]);
+        (hitBuiltInDeviceStrong && isFindMyDeviced);
 
     if (shouldTrigger && self.config.ignoreSelfFindMy) {
         BOOL suppressForSelfOpen = NO;
@@ -640,8 +744,8 @@ static NSInteger FMAIntegerOrDefault(id val, NSInteger fallback) {
     }
 
     if (self.config.includeDebugLogs && isSecureLocationsEvent &&
-        ([msgLower containsString:@"startlocationmonitoring"] ||
-         [msgLower containsString:@"received location command push"])) {
+        (FMALowerStringContainsLiteral(msgLower, @"startlocationmonitoring") ||
+         FMALowerStringContainsLiteral(msgLower, @"received location command push"))) {
         long long selfMs = self.lastSelfFindMyOpenTime
             ? (long long)([now timeIntervalSinceDate:self.lastSelfFindMyOpenTime] * 1000.0) : -1;
         long long bgMs = self.lastSelfFindMyBackgroundTime

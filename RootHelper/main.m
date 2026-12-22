@@ -451,12 +451,49 @@ static void FMATruncateDaemonLogIfNeeded(void) {
     if (stat(kFMADaemonLogPath.UTF8String, &st) != 0) return;
     if (st.st_size <= (off_t)kFMAMaxDaemonLogBytes) return;
 
-    NSData *data = [NSData dataWithContentsOfFile:kFMADaemonLogPath];
-    if (!data || data.length <= kFMAMaxDaemonLogBytes) return;
-    NSRange tailRange = NSMakeRange(data.length - kFMADaemonLogKeepBytes, kFMADaemonLogKeepBytes);
-    NSData *tail = [data subdataWithRange:tailRange];
-    [tail writeToFile:kFMADaemonLogPath atomically:YES];
-    chmod(kFMADaemonLogPath.UTF8String, 0600);
+    // Truncate in place so an already-running daemon's O_APPEND stdout/stderr fd stays valid.
+    int fd = open(kFMADaemonLogPath.UTF8String, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    if (fstat(fd, &st) == 0 && st.st_size > (off_t)kFMAMaxDaemonLogBytes && st.st_size > (off_t)kFMADaemonLogKeepBytes) {
+        size_t keepBytes = (size_t)kFMADaemonLogKeepBytes;
+        off_t readOffset = st.st_size - (off_t)keepBytes;
+        uint8_t *buf = (uint8_t *)malloc(keepBytes);
+        if (buf) {
+            size_t totalRead = 0;
+            while (totalRead < keepBytes) {
+                ssize_t n = pread(fd, buf + totalRead, keepBytes - totalRead, readOffset + (off_t)totalRead);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0) break;
+                totalRead += (size_t)n;
+            }
+            if (totalRead > 0) {
+                size_t totalWritten = 0;
+                BOOL writeOK = YES;
+                while (totalWritten < totalRead) {
+                    ssize_t n = pwrite(fd, buf + totalWritten, totalRead - totalWritten, (off_t)totalWritten);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        writeOK = NO;
+                        break;
+                    }
+                    if (n == 0) {
+                        writeOK = NO;
+                        break;
+                    }
+                    totalWritten += (size_t)n;
+                }
+                if (writeOK) {
+                    ftruncate(fd, (off_t)totalWritten);
+                }
+            }
+            free(buf);
+        }
+        fchmod(fd, 0600);
+    }
+    close(fd);
 }
 
 static int FMAStopDaemonInternal(BOOL unloadLaunchd) {

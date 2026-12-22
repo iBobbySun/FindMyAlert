@@ -46,6 +46,7 @@ static const NSTimeInterval kFMACaptureBufferFlushIntervalSeconds = 5.0;
 @property (nonatomic, copy) NSString *lastDeliveryResult;
 @property (nonatomic, strong, nullable) NSDate *lastEventAt;
 @property (nonatomic, strong) dispatch_queue_t stateQueue;
+@property (nonatomic, strong) dispatch_queue_t deliveryQueue;
 @property (nonatomic, copy, nullable) NSString *lastStatusKey;
 @property (nonatomic, assign) BOOL hasWrittenStatus;
 @property (atomic, assign) BOOL captureActive;
@@ -215,6 +216,7 @@ static NSString *FMABundleVersion(void) {
         _lastError = @"";
         _lastDeliveryResult = @"";
         _stateQueue = dispatch_queue_create("com.findmyalert.daemon.state", DISPATCH_QUEUE_SERIAL);
+        _deliveryQueue = dispatch_queue_create("com.findmyalert.daemon.delivery", DISPATCH_QUEUE_SERIAL);
         FMAConfig *cfg = [FMAConfig loadFromFile:kFMAConfigPath];
         _engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
         _captureHandledUntil = FMAReadExistingCaptureUntil(kFMACapturePath);
@@ -362,8 +364,36 @@ static NSString *FMABundleVersion(void) {
 }
 
 - (void)sendTestNotificationAsync {
+    __weak typeof(self) weakSelf = self;
     dispatch_async(self.stateQueue, ^{
-        [self sendTestNotificationOnQueueWithDetachedAlertExecPath:NULL];
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        FMAConfig *cfg = [FMAConfig loadFromFile:kFMAConfigPath];
+        strongSelf.engine.config = cfg;
+        NSString *title = nil;
+        NSString *subtitle = nil;
+        NSString *body = nil;
+        NSDate *now = [NSDate date];
+        [strongSelf.engine renderNotificationForType:kFMATrackTypeFriends
+                                             process:@"fmfd"
+                                              detail:@"测试通知（模拟好友查找位置请求）"
+                                           timestamp:now
+                                            outTitle:&title
+                                         outSubtitle:&subtitle
+                                             outBody:&body];
+        dispatch_async(strongSelf.deliveryQueue, ^{
+            NSDictionary *res = [FMANotifier deliverNotificationWithTitle:title
+                                                                 subtitle:subtitle
+                                                                     body:body
+                                                                   config:cfg];
+            NSString *deliveryText = [res[@"success"] boolValue]
+                ? @"ok"
+                : (res[@"error"] ?: @"error");
+            dispatch_async(strongSelf.stateQueue, ^{
+                strongSelf.lastDeliveryResult = deliveryText;
+                [strongSelf writeStatusSnapshotOnQueue];
+            });
+        });
     });
 }
 
@@ -581,6 +611,7 @@ static NSString *FMABundleVersion(void) {
                 NSString *title = nil;
                 NSString *subtitle = nil;
                 NSString *body = nil;
+                FMAConfig *deliveryConfig = strongSelf.engine.config;
                 [strongSelf.engine renderNotificationForType:result.trackType
                                                      process:result.process
                                                       detail:result.summary
@@ -589,24 +620,32 @@ static NSString *FMABundleVersion(void) {
                                                  outSubtitle:&subtitle
                                                      outBody:&body];
 
-                NSDictionary *delivery = [FMANotifier deliverNotificationWithTitle:title
-                                                                          subtitle:subtitle
-                                                                              body:body
-                                                                            config:strongSelf.engine.config];
-                BOOL delivered = [delivery[@"success"] boolValue];
-                // A failed delivery must not hold the cooldown / remote-command dedupe: the next
-                // retried locate command should be allowed to notify.
-                [strongSelf.engine noteDeliveryResult:delivered forResult:result];
-                strongSelf.lastDeliveryResult = delivered
-                    ? @"ok"
-                    : (delivery[@"error"] ?: @"error");
+                // Notification delivery waits up to 2.5 s for UserNotifications; run it on
+                // deliveryQueue so stateQueue stays responsive for incoming events, capture
+                // flushes, and config reloads.
+                dispatch_async(strongSelf.deliveryQueue, ^{
+                    NSDictionary *delivery = [FMANotifier deliverNotificationWithTitle:title
+                                                                              subtitle:subtitle
+                                                                                  body:body
+                                                                                config:deliveryConfig];
+                    BOOL delivered = [delivery[@"success"] boolValue];
+                    [FMANotifier appendEventRecord:result
+                                    deliveredTitle:title
+                                 deliveredSubtitle:subtitle
+                                     deliveredBody:body
+                                    deliveryResult:delivery];
 
-                [FMANotifier appendEventRecord:result
-                                  deliveredTitle:title
-                               deliveredSubtitle:subtitle
-                                   deliveredBody:body
-                                  deliveryResult:delivery];
-                [strongSelf writeStatusSnapshotOnQueue];
+                    NSString *deliveryText = delivered
+                        ? @"ok"
+                        : (delivery[@"error"] ?: @"error");
+                    dispatch_async(strongSelf.stateQueue, ^{
+                        // A failed delivery must not hold the cooldown / remote-command dedupe:
+                        // the next retried locate command should be allowed to notify.
+                        [strongSelf.engine noteDeliveryResult:delivered forResult:result];
+                        strongSelf.lastDeliveryResult = deliveryText;
+                        [strongSelf writeStatusSnapshotOnQueue];
+                    });
+                });
             }
         });
     } statusCallback:^(BOOL active, NSString * _Nullable errorMessage) {
@@ -647,10 +686,14 @@ static NSString *FMABundleVersion(void) {
 }
 
 - (void)stop {
-    // Stop the live stream synchronously before draining stateQueue so no in-flight stream
-    // callback can enqueue more events or recreate daemon.status.json during shutdown.
+    // Stop the live stream synchronously before draining queues so no in-flight stream callback
+    // can enqueue more events, then wait for any in-flight delivery and event persistence to
+    // finish before flushing capture/raw logs and removing daemon.status.json.
     [self.logStream stop];
+    dispatch_sync(self.stateQueue, ^{});
+    dispatch_sync(self.deliveryQueue, ^{});
     dispatch_sync(self.stateQueue, ^{
+        self.suppressesStatusWrites = YES;
         [self stopCaptureOnQueueWithReason:@"shutdown"];
         [FMANotifier flushRawLogs];
     });
@@ -735,23 +778,6 @@ int main(int argc, char *argv[]) {
                                             CFNotificationSuspensionBehaviorDeliverImmediately);
         }
 
-        // Graceful shutdown on SIGTERM / SIGINT
-        signal(SIGTERM, SIG_IGN);
-        signal(SIGINT, SIG_IGN);
-        dispatch_source_t sigtermSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
-        dispatch_source_set_event_handler(sigtermSrc, ^{
-            [gRuntime stop];
-            exit(0);
-        });
-        dispatch_resume(sigtermSrc);
-
-        dispatch_source_t sigintSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
-        dispatch_source_set_event_handler(sigintSrc, ^{
-            [gRuntime stop];
-            exit(0);
-        });
-        dispatch_resume(sigintSrc);
-
         // Periodic heartbeat & log/event trim every 60s (serialized on stateQueue). The trims
         // only stat the files now, and the status write is skipped when nothing has changed.
         dispatch_source_t heartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -760,6 +786,25 @@ int main(int argc, char *argv[]) {
             [gRuntime performPeriodicMaintenance];
         });
         dispatch_resume(heartbeatTimer);
+
+        // Graceful shutdown on SIGTERM / SIGINT
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        dispatch_source_t sigtermSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sigtermSrc, ^{
+            dispatch_source_cancel(heartbeatTimer);
+            [gRuntime stop];
+            exit(0);
+        });
+        dispatch_resume(sigtermSrc);
+
+        dispatch_source_t sigintSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sigintSrc, ^{
+            dispatch_source_cancel(heartbeatTimer);
+            [gRuntime stop];
+            exit(0);
+        });
+        dispatch_resume(sigintSrc);
 
         [gRuntime start];
         [[NSRunLoop mainRunLoop] run];

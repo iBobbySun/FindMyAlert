@@ -45,8 +45,9 @@ static const NSTimeInterval kFMALivenessCheckDelaySeconds = 20.0;
 // Stream-level relevance rules. These message conditions used to be part of the stream
 // predicate, but diagnosticd only supports pid / process / processImagePath / subsystem /
 // category server-side, so they were evaluated only after every line of the watched processes
-// had already been delivered. Filtering here keeps exactly the same set of events at a
-// fraction of the cost. Keep the keyword lists in sync with DetectionEngine.
+// had already been delivered. Here we only pre-filter SpringBoard lines to those mentioning
+// com.apple.findmy; Find My daemon lines pass straight through so DetectionEngine stays the
+// single source of truth for keyword, noise, and user extraKeywords rules.
 typedef NS_ENUM(NSInteger, FMAMessageFilterKind) {
     FMAMessageFilterKindUnwatched = 0,
     FMAMessageFilterKindAlways,
