@@ -2,7 +2,10 @@
 #import <UserNotifications/UserNotifications.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
+#import <errno.h>
+#import <fcntl.h>
 #import <sys/stat.h>
+#import <unistd.h>
 
 @interface UNUserNotificationCenter (FMAPrivate)
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier;
@@ -28,7 +31,36 @@ static NSString *FMAISODateString(NSDate *date) {
         iso = [[NSISO8601DateFormatter alloc] init];
         iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
     });
-    return [iso stringFromDate:date ?: [NSDate date]];
+    @synchronized (iso) {
+        return [iso stringFromDate:date ?: [NSDate date]];
+    }
+}
+
+static id FMAEventsIOLock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [[NSObject alloc] init];
+    });
+    return lock;
+}
+
+static id FMARawLogIOLock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [[NSObject alloc] init];
+    });
+    return lock;
+}
+
+static dispatch_queue_t FMARawLogFlushQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.findmyalert.notifier.rawFlush", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
 }
 
 static void FMAEnsureFileAppReadable(NSString *path) {
@@ -70,10 +102,31 @@ static void FMAAppendJSONLine(NSString *path, NSDictionary *dict) {
 
 // Raw log lines are buffered and written in batches. The file is diagnostics only, and the old
 // per-line open / seek / write / chmod cost far more than serializing the line itself.
+// Lock order is always FMARawLogIOLock() -> @synchronized([FMANotifier class]).
 static NSMutableArray<NSData *> *gFMARawLogBuffer = nil; // guarded by @synchronized([FMANotifier class])
 static NSDate *gFMARawLogFlushTime = nil;
+static dispatch_source_t gFMARawLogFlushTimer = nil; // guarded by @synchronized([FMANotifier class])
 static const NSUInteger kFMARawLogFlushBatchSize = 32;
 static const NSTimeInterval kFMARawLogFlushIntervalSeconds = 5.0;
+
+static void FMACancelRawLogFlushTimerLocked(void) {
+    if (gFMARawLogFlushTimer) {
+        dispatch_source_cancel(gFMARawLogFlushTimer);
+        gFMARawLogFlushTimer = nil;
+    }
+}
+
+static void FMAArmRawLogFlushTimerLocked(void) {
+    if (gFMARawLogFlushTimer) return;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, FMARawLogFlushQueue());
+    dispatch_time_t fireAt = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kFMARawLogFlushIntervalSeconds * NSEC_PER_SEC));
+    dispatch_source_set_timer(timer, fireAt, DISPATCH_TIME_FOREVER, (uint64_t)(0.5 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(timer, ^{
+        [FMANotifier flushRawLogs];
+    });
+    gFMARawLogFlushTimer = timer;
+    dispatch_resume(timer);
+}
 
 // Trimming is size based so the common heartbeat path costs one stat instead of reading and
 // splitting the whole file. The kept tail starts at a line boundary so the app never sees half
@@ -302,7 +355,9 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         @"deliveryMethod": deliveryResult[@"method"] ?: @"daemon_un",
         @"deliveryError": deliveryResult[@"error"] ?: @""
     };
-    FMAAppendJSONLine(kFMAEventsPath, record);
+    @synchronized (FMAEventsIOLock()) {
+        FMAAppendJSONLine(kFMAEventsPath, record);
+    }
     [self postDarwinNotification:kFMADarwinEventPosted];
 }
 
@@ -336,6 +391,9 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         flushNow = (gFMARawLogBuffer.count >= kFMARawLogFlushBatchSize) ||
                    (gFMARawLogFlushTime == nil) ||
                    ([[NSDate date] timeIntervalSinceDate:gFMARawLogFlushTime] >= kFMARawLogFlushIntervalSeconds);
+        if (!flushNow) {
+            FMAArmRawLogFlushTimerLocked();
+        }
     }
     if (flushNow) {
         [self flushRawLogs];
@@ -343,43 +401,53 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
 }
 
 + (void)flushRawLogs {
-    NSArray<NSData *> *pending = nil;
-    @synchronized (self) {
-        if (gFMARawLogBuffer.count > 0) {
-            pending = gFMARawLogBuffer;
-            gFMARawLogBuffer = [NSMutableArray array];
+    @synchronized (FMARawLogIOLock()) {
+        NSArray<NSData *> *pending = nil;
+        @synchronized (self) {
+            FMACancelRawLogFlushTimerLocked();
+            if (gFMARawLogBuffer.count > 0) {
+                pending = gFMARawLogBuffer;
+                gFMARawLogBuffer = [NSMutableArray array];
+            }
+            gFMARawLogFlushTime = [NSDate date];
         }
-        gFMARawLogFlushTime = [NSDate date];
-    }
-    if (pending.count == 0) return;
+        if (pending.count == 0) return;
 
-    NSMutableData *data = [NSMutableData data];
-    for (NSData *line in pending) {
-        [data appendData:line];
+        NSMutableData *data = [NSMutableData data];
+        for (NSData *line in pending) {
+            [data appendData:line];
+        }
+        FMAAppendData(kFMARawLogsPath, data);
     }
-    FMAAppendData(kFMARawLogsPath, data);
 }
 
 + (void)discardRawLogBuffer {
     @synchronized (self) {
+        FMACancelRawLogFlushTimerLocked();
         gFMARawLogBuffer = [NSMutableArray array];
         gFMARawLogFlushTime = nil;
     }
 }
 
 + (void)clearRawLogsOnDisk {
-    [self discardRawLogBuffer];
-    [@"" writeToFile:kFMARawLogsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    FMAEnsureFileAppReadable(kFMARawLogsPath);
+    @synchronized (FMARawLogIOLock()) {
+        [self discardRawLogBuffer];
+        [@"" writeToFile:kFMARawLogsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        FMAEnsureFileAppReadable(kFMARawLogsPath);
+    }
 }
 
 + (void)trimRawLogsIfNeeded {
-    [self flushRawLogs];
-    FMATrimJSONLinesFileBySize(kFMARawLogsPath, 128 * 1024, 64 * 1024);
+    @synchronized (FMARawLogIOLock()) {
+        [self flushRawLogs];
+        FMATrimJSONLinesFileBySize(kFMARawLogsPath, 128 * 1024, 64 * 1024);
+    }
 }
 
 + (void)trimEventsIfNeeded {
-    FMATrimJSONLinesFileBySize(kFMAEventsPath, 1024 * 1024, 512 * 1024);
+    @synchronized (FMAEventsIOLock()) {
+        FMATrimJSONLinesFileBySize(kFMAEventsPath, 1024 * 1024, 512 * 1024);
+    }
 }
 
 + (void)trimDaemonLogIfNeeded {
@@ -387,14 +455,53 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
     struct stat st;
     if (stat(logPath.UTF8String, &st) != 0) return;
     static const off_t kMaxBytes = 512 * 1024;
-    static const NSUInteger kKeepBytes = 64 * 1024;
+    static const size_t kKeepBytes = 64 * 1024;
     if (st.st_size <= kMaxBytes) return;
 
-    NSData *data = [NSData dataWithContentsOfFile:logPath];
-    if (!data || data.length <= (NSUInteger)kMaxBytes) return;
-    NSData *tail = [data subdataWithRange:NSMakeRange(data.length - kKeepBytes, kKeepBytes)];
-    [tail writeToFile:logPath atomically:YES];
-    chmod(logPath.UTF8String, 0600);
+    // Truncate in place to keep the inode intact: a directly-spawned daemon redirects its
+    // stdout/stderr to daemon.log with O_APPEND, so replacing the file atomically would orphan
+    // those descriptors until the next restart.
+    int fd = open(logPath.UTF8String, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    if (fstat(fd, &st) == 0 && st.st_size > kMaxBytes && st.st_size > (off_t)kKeepBytes) {
+        off_t readOffset = st.st_size - (off_t)kKeepBytes;
+        uint8_t *buf = (uint8_t *)malloc(kKeepBytes);
+        if (buf) {
+            size_t totalRead = 0;
+            while (totalRead < kKeepBytes) {
+                ssize_t n = pread(fd, buf + totalRead, kKeepBytes - totalRead, readOffset + (off_t)totalRead);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0) break;
+                totalRead += (size_t)n;
+            }
+            if (totalRead > 0) {
+                size_t totalWritten = 0;
+                BOOL writeOK = YES;
+                while (totalWritten < totalRead) {
+                    ssize_t n = pwrite(fd, buf + totalWritten, totalRead - totalWritten, (off_t)totalWritten);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        writeOK = NO;
+                        break;
+                    }
+                    if (n == 0) {
+                        writeOK = NO;
+                        break;
+                    }
+                    totalWritten += (size_t)n;
+                }
+                if (writeOK) {
+                    ftruncate(fd, (off_t)totalWritten);
+                }
+            }
+            free(buf);
+        }
+        fchmod(fd, 0600);
+    }
+    close(fd);
 }
 
 @end
