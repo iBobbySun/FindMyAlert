@@ -26,11 +26,8 @@
 依赖环境：macOS + Xcode + Homebrew `ldid`
 
 ```bash
-# 运行核心检测引擎单元测试
-clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Tests/DetectionEngineTests.m -o /tmp/DetectionEngineTests && /tmp/DetectionEngineTests
-
-# 运行日志流过滤规则单元测试
-clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/LiveLogStream.m Tests/LiveLogStreamFilterTests.m -o /tmp/LiveLogStreamFilterTests && /tmp/LiveLogStreamFilterTests
+# 运行全部单元测试（检测引擎、日志流过滤、Notifier/状态文件、Swift/ObjC 配置一致性与 ReplayCapture 校验）
+bash Scripts/run_tests.sh
 
 # 构建签名并打包 .tipa
 bash Scripts/build_tipa.sh
@@ -65,4 +62,4 @@ clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Da
 /tmp/ReplayCapture capture.jsonl
 ```
 
-输出里每一行是引擎对这条日志的处理结果：`triggered`、`suppressed-self-open`、`suppressed-cooldown`、`suppressed-disabled-type`（该类型通知已在设置里关闭）、`push-evidence`、`no-trigger`（命中信号但未达到报警条件）、`no-hit`（未命中信号）、`noise`、`aps-noise`、`self-open-marker`、`self-background-marker`、`filtered`（被日志流过滤）。`captured` 列是抓取当时的处理结果，和新结果不同说明规则改动改变了判定。`--sensitivity strict|balanced|sensitive` 可以按指定档位回放，`--quiet` 只输出统计。`Tests/Fixtures/synthetic_capture.jsonl` 是一份格式示例。
+输出里每一行是引擎对这条日志的处理结果：`triggered`、`suppressed-self-open`、`suppressed-cooldown`、`suppressed-disabled-type`（该类型通知已在设置里关闭）、`push-evidence`、`no-trigger`（命中信号但未达到报警条件）、`no-hit`（未命中信号）、`noise`、`aps-noise`、`self-open-marker`、`self-background-marker`、`filtered`（被日志流或子系统谓词过滤）。`captured` 列是抓取当时的处理结果，和新结果不同说明规则改动改变了判定（summary 会汇总 `changed` 条数）。支持 `--sensitivity strict|balanced|sensitive`、`--extra-keyword <kw>`（可重复）、`--diff-only`（仅输出判定变化的行）与 `--quiet`（仅输出统计）。`Tests/Fixtures/synthetic_capture.jsonl` 是一份格式示例。

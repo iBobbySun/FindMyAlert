@@ -1,19 +1,20 @@
 import Foundation
 
 enum FMAPaths {
-    static let stateDir = "/var/mobile/Library/Preferences/FindMyAlert"
-    static let configPath = "/var/mobile/Library/Preferences/FindMyAlert/config.json"
-    static let eventsPath = "/var/mobile/Library/Preferences/FindMyAlert/events.jsonl"
-    static let rawLogsPath = "/var/mobile/Library/Preferences/FindMyAlert/raw.jsonl"
-    static let capturePath = "/var/mobile/Library/Preferences/FindMyAlert/capture.jsonl"
-    static let daemonPidPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.pid"
-    static let daemonStatusPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json"
-    static let daemonLogPath = "/var/mobile/Library/Preferences/FindMyAlert/daemon.log"
+    static let stateDir = FMA_STATE_DIR
+    static let configPath = FMA_CONFIG_PATH
+    static let eventsPath = FMA_EVENTS_PATH
+    static let rawLogsPath = FMA_RAW_LOGS_PATH
+    static let capturePath = FMA_CAPTURE_PATH
+    static let daemonPidPath = FMA_DAEMON_PID_PATH
+    static let daemonStatusPath = FMA_DAEMON_STATUS_PATH
+    static let daemonLogPath = FMA_DAEMON_LOG_PATH
 
-    static let bundleId = "com.findmyalert.app"
-    static let darwinConfigChanged = "com.findmyalert.app.configChanged"
-    static let darwinEventPosted = "com.findmyalert.app.event"
-    static let darwinTestNotify = "com.findmyalert.app.testNotify"
+    static let bundleId = FMA_BUNDLE_IDENTIFIER
+    static let darwinConfigChanged = FMA_DARWIN_CONFIG_CHANGED
+    static let darwinEventPosted = FMA_DARWIN_EVENT_POSTED
+    static let darwinTestNotify = FMA_DARWIN_TEST_NOTIFY
+    static let darwinClearRawLogs = FMA_DARWIN_CLEAR_RAW_LOGS
 }
 
 enum DetectionSensitivity: Int, Codable, CaseIterable, Identifiable {
@@ -50,14 +51,14 @@ struct NotificationPreset: Identifiable {
 }
 
 struct AlertConfig: Codable, Equatable {
-    var notificationTitle: String = "查岗提醒"
-    var notificationSubtitle: String = ""
-    var notificationBody: String = "检测到「{type}」正在获取你的位置（{time}）"
+    var notificationTitle: String = FMA_DEFAULT_NOTIFICATION_TITLE
+    var notificationSubtitle: String = FMA_DEFAULT_NOTIFICATION_SUBTITLE
+    var notificationBody: String = FMA_DEFAULT_NOTIFICATION_BODY
     var useSeparateTemplates: Bool = false
-    var deviceTitle: String = "设备定位提醒"
-    var deviceBody: String = "检测到「查找」App 正在定位你的设备（{time}）"
-    var friendsTitle: String = "联系人定位提醒"
-    var friendsBody: String = "检测到「查找」App 正在通过联系人获取你的位置（{time}）"
+    var deviceTitle: String = FMA_DEFAULT_DEVICE_TITLE
+    var deviceBody: String = FMA_DEFAULT_DEVICE_BODY
+    var friendsTitle: String = FMA_DEFAULT_FRIENDS_TITLE
+    var friendsBody: String = FMA_DEFAULT_FRIENDS_BODY
     var soundEnabled: Bool = true
     var timeSensitive: Bool = true
     var systemAlertFallback: Bool = false
@@ -104,9 +105,9 @@ struct AlertConfig: Codable, Equatable {
             id: "default",
             name: "默认查岗提醒",
             badge: "直观",
-            title: "查岗提醒",
-            subtitle: "",
-            body: "检测到「{type}」正在获取你的位置（{time}）"
+            title: FMA_DEFAULT_NOTIFICATION_TITLE,
+            subtitle: FMA_DEFAULT_NOTIFICATION_SUBTITLE,
+            body: FMA_DEFAULT_NOTIFICATION_BODY
         ),
         NotificationPreset(
             id: "express",
@@ -165,20 +166,20 @@ struct AlertConfig: Codable, Equatable {
     /// Exact matches only, so user-customized templates are preserved.
     mutating func migrateLegacyDefaults() -> Bool {
         var changed = false
-        if deviceTitle == "查找设备定位提醒" {
-            deviceTitle = "设备定位提醒"
+        if deviceTitle == FMA_LEGACY_DEVICE_TITLE {
+            deviceTitle = FMA_DEFAULT_DEVICE_TITLE
             changed = true
         }
-        if deviceBody == "检测到「查找我的 iPhone」正在定位你的设备（{time}）" {
-            deviceBody = "检测到「查找」App 正在定位你的设备（{time}）"
+        if deviceBody == FMA_LEGACY_DEVICE_BODY {
+            deviceBody = FMA_DEFAULT_DEVICE_BODY
             changed = true
         }
-        if friendsTitle == "好友查岗提醒" {
-            friendsTitle = "联系人定位提醒"
+        if friendsTitle == FMA_LEGACY_FRIENDS_TITLE {
+            friendsTitle = FMA_DEFAULT_FRIENDS_TITLE
             changed = true
         }
-        if friendsBody == "检测到「查找朋友」正在获取你的位置（{time}）" {
-            friendsBody = "检测到「查找」App 正在通过联系人获取你的位置（{time}）"
+        if friendsBody == FMA_LEGACY_FRIENDS_BODY {
+            friendsBody = FMA_DEFAULT_FRIENDS_BODY
             changed = true
         }
         return changed
@@ -206,10 +207,10 @@ struct AlertConfig: Codable, Equatable {
         var bodyTpl = notificationBody
 
         if useSeparateTemplates {
-            if trackType == "findMyDevice" {
+            if trackType == FMA_TRACK_TYPE_DEVICE {
                 if !deviceTitle.isEmpty { titleTpl = deviceTitle }
                 if !deviceBody.isEmpty { bodyTpl = deviceBody }
-            } else if trackType == "findMyFriends" {
+            } else if trackType == FMA_TRACK_TYPE_FRIENDS {
                 if !friendsTitle.isEmpty { titleTpl = friendsTitle }
                 if !friendsBody.isEmpty { bodyTpl = friendsBody }
             }
@@ -244,9 +245,9 @@ struct AlertConfig: Codable, Equatable {
         guard !template.isEmpty else { return "" }
         let typeDisplay: String
         switch trackType {
-        case "findMyDevice": typeDisplay = "查找设备"
-        case "findMyFriends": typeDisplay = "查找联系人"
-        default: typeDisplay = "查找位置"
+        case FMA_TRACK_TYPE_DEVICE: typeDisplay = FMA_TRACK_DISPLAY_DEVICE
+        case FMA_TRACK_TYPE_FRIENDS: typeDisplay = FMA_TRACK_DISPLAY_FRIENDS
+        default: typeDisplay = FMA_TRACK_DISPLAY_GENERIC
         }
 
         return template

@@ -202,8 +202,9 @@ final class DaemonController: ObservableObject {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         let rc = sysctl(&mib, 4, &info, &size, nil, 0)
         guard rc == 0, size >= MemoryLayout<kinfo_proc>.size else { return nil }
-        return withUnsafePointer(to: &info.kp_proc.p_comm) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.kp_proc.p_comm)) { cStr in
+        let commSize = MemoryLayout.size(ofValue: info.kp_proc.p_comm)
+        return withUnsafePointer(to: info.kp_proc.p_comm) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: commSize) { cStr in
                 let name = String(cString: cStr)
                 return name.isEmpty ? nil : name
             }

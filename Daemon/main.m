@@ -168,40 +168,6 @@ static NSString *FMATruncatedMessage(NSString *message, NSUInteger maxLength) {
     return [FMANotifier truncateString:message maxLength:maxLength];
 }
 
-// Reads the header line of an existing capture.jsonl and returns its recorded captureUntil
-// timestamp (0 if unavailable). Used on startup so restarting the daemon while a previous
-// capture's captureUntil is still in the future never overwrites the existing capture file.
-static NSTimeInterval FMAReadExistingCaptureUntil(NSString *path) {
-    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
-    if (!fh) return 0;
-    NSData *chunk = nil;
-    @try {
-        chunk = [fh readDataOfLength:8192];
-    } @catch (NSException *ex) {
-        chunk = nil;
-    } @finally {
-        [fh closeFile];
-    }
-    if (chunk.length == 0) return 0;
-    const uint8_t *bytes = (const uint8_t *)chunk.bytes;
-    NSUInteger lineLen = 0;
-    while (lineLen < chunk.length && bytes[lineLen] != '\n') {
-        lineLen += 1;
-    }
-    if (lineLen == 0) return 0;
-    NSData *firstLine = [chunk subdataWithRange:NSMakeRange(0, lineLen)];
-    id parsed = [NSJSONSerialization JSONObjectWithData:firstLine options:0 error:nil];
-    if (![parsed isKindOfClass:[NSDictionary class]]) return 0;
-    NSDictionary *header = (NSDictionary *)parsed;
-    if (![header[@"type"] isEqualToString:@"header"]) return 0;
-    id untilVal = header[@"captureUntil"];
-    if ([untilVal isKindOfClass:[NSNumber class]]) {
-        NSTimeInterval v = [(NSNumber *)untilVal doubleValue];
-        return v > 0 ? v : 0;
-    }
-    return 0;
-}
-
 static NSString *FMABundleVersion(void) {
     NSString *version = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"];
     return version.length > 0 ? version : @"";
@@ -219,7 +185,7 @@ static NSString *FMABundleVersion(void) {
         _deliveryQueue = dispatch_queue_create("com.findmyalert.daemon.delivery", DISPATCH_QUEUE_SERIAL);
         FMAConfig *cfg = [FMAConfig loadFromFile:kFMAConfigPath];
         _engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
-        _captureHandledUntil = FMAReadExistingCaptureUntil(kFMACapturePath);
+        _captureHandledUntil = [FMANotifier readCaptureUntilFromFile:kFMACapturePath];
     }
     return self;
 }

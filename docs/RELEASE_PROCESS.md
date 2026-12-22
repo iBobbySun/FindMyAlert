@@ -12,11 +12,10 @@
 
 ## 1. 日常代码变更
 
-1. 完成改动，按 README 跑单测：
+1. 完成改动，运行全部单测与回放校验：
 
    ```bash
-   clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/DetectionEngine.m Tests/DetectionEngineTests.m -o /tmp/DetectionEngineTests && /tmp/DetectionEngineTests
-   clang -fobjc-arc -Wall -Werror -framework Foundation Daemon/LiveLogStream.m Tests/LiveLogStreamFilterTests.m -o /tmp/LiveLogStreamFilterTests && /tmp/LiveLogStreamFilterTests
+   bash Scripts/run_tests.sh
    ```
 
 2. 检查 `git status` / `git diff`，确认没有密钥、构建产物或无关文件。
@@ -69,12 +68,12 @@ git switch -c release/vX.Y.Z
 
 - `README.md` 中的 `build/FindMyAlert_vX.Y.Z.tipa`
 - `docs/FINDMYALERT_DEPLOY_GUIDE.md` 中的版本与 tipa 文件名
-- `实机验证报告_2026-12-10.md` 追加本次版本的验证章节（若本次有真机验证）
+- `docs/reports/实机验证报告_2026-12-10.md` 追加本次版本的验证章节（若本次有真机验证）
 
 ### 2.3 测试与构建
 
 ```bash
-# 两条单测（见 §1.1）
+bash Scripts/run_tests.sh
 ./Scripts/build_tipa.sh
 ```
 
@@ -91,7 +90,7 @@ shasum -a 256 build/FindMyAlert_vX.Y.Z.tipa
 ### 2.4 提交 release 分支
 
 ```bash
-git add FindMyAlert.xcodeproj/project.pbxproj README.md docs/FINDMYALERT_DEPLOY_GUIDE.md "实机验证报告_2026-12-10.md"
+git add FindMyAlert.xcodeproj/project.pbxproj README.md docs/FINDMYALERT_DEPLOY_GUIDE.md "docs/reports/实机验证报告_2026-12-10.md"
 git commit -m "Release vX.Y.Z: <summary>" -m "<changelog>" -m "Co-Authored-By: Claude Code <noreply@anthropic.com>"
 git push -u origin release/vX.Y.Z
 ```
@@ -141,7 +140,7 @@ gh release create vX.Y.Z build/FindMyAlert_vX.Y.Z.tipa \
 
 ## 3. 发版检查清单
 
-- [ ] 单测通过（检测引擎 + 日志流过滤）
+- [ ] 单测全部通过（`bash Scripts/run_tests.sh`）
 - [ ] `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` 两套配置均已更新
 - [ ] tipa 内版本号与 build 号正确
 - [ ] README / 部署手册中的 tipa 文件名已更新

@@ -6,7 +6,7 @@
 #import "../Daemon/LiveLogStream.h"
 
 static void PrintUsage(void) {
-    fprintf(stderr, "usage: ReplayCapture <capture.jsonl> [--sensitivity strict|balanced|sensitive] [--quiet]\n");
+    fprintf(stderr, "usage: ReplayCapture <capture.jsonl> [--sensitivity strict|balanced|sensitive] [--extra-keyword <kw>]... [--diff-only] [--quiet]\n");
 }
 
 static NSDate *ParseTimestamp(NSString *value) {
@@ -25,8 +25,11 @@ static NSDate *ParseTimestamp(NSString *value) {
 
 static NSString *PreviewMessage(NSString *message) {
     NSString *value = [message stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    if (value.length > 80) {
-        value = [[value substringToIndex:80] stringByAppendingString:@"…"];
+    static const NSUInteger kPreviewMaxLength = 80;
+    if (value.length > kPreviewMaxLength) {
+        NSRange seqRange = [value rangeOfComposedCharacterSequenceAtIndex:kPreviewMaxLength];
+        NSUInteger cut = (seqRange.location < kPreviewMaxLength) ? seqRange.location : kPreviewMaxLength;
+        value = [[value substringToIndex:cut] stringByAppendingString:@"…"];
     }
     return value;
 }
@@ -35,11 +38,21 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *path = nil;
         NSString *sensitivityArg = nil;
+        NSMutableArray<NSString *> *extraKeywordOverrides = [NSMutableArray array];
+        BOOL diffOnly = NO;
         BOOL quiet = NO;
         for (int i = 1; i < argc; i++) {
             NSString *arg = [NSString stringWithUTF8String:argv[i]];
             if ([arg isEqualToString:@"--sensitivity"] && i + 1 < argc) {
                 sensitivityArg = [NSString stringWithUTF8String:argv[++i]];
+            } else if ([arg isEqualToString:@"--extra-keyword"] && i + 1 < argc) {
+                NSString *kw = [[NSString stringWithUTF8String:argv[++i]]
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (kw.length > 0) {
+                    [extraKeywordOverrides addObject:kw];
+                }
+            } else if ([arg isEqualToString:@"--diff-only"]) {
+                diffOnly = YES;
             } else if ([arg isEqualToString:@"--quiet"]) {
                 quiet = YES;
             } else if ([arg hasPrefix:@"--"]) {
@@ -47,6 +60,9 @@ int main(int argc, const char *argv[]) {
                 return 2;
             } else if (path == nil) {
                 path = arg;
+            } else {
+                PrintUsage();
+                return 2;
             }
         }
         if (path.length == 0) {
@@ -95,18 +111,31 @@ int main(int argc, const char *argv[]) {
             }
         }
 
+        if (extraKeywordOverrides.count > 0) {
+            NSMutableArray<NSString *> *merged = [NSMutableArray arrayWithArray:config.extraKeywords ?: @[]];
+            for (NSString *kw in extraKeywordOverrides) {
+                if (![merged containsObject:kw]) {
+                    [merged addObject:kw];
+                }
+            }
+            config.extraKeywords = merged;
+        }
+
         if (!quiet) {
             NSString *version = header[@"version"] ?: @"-";
             NSString *createdAt = header[@"createdAt"] ?: @"-";
-            printf("capture: %s  version=%s  created=%s  sensitivity=%ld  cooldown=%.0fs  events=%lu\n",
+            printf("capture: %s  version=%s  created=%s  sensitivity=%ld  cooldown=%.0fs  extraKeywords=%lu  events=%lu\n",
                    [path lastPathComponent].UTF8String, version.UTF8String, createdAt.UTF8String,
-                   (long)config.sensitivity, config.cooldownSeconds, (unsigned long)events.count);
+                   (long)config.sensitivity, config.cooldownSeconds,
+                   (unsigned long)config.extraKeywords.count, (unsigned long)events.count);
             printf("%-26s %-14s %-22s %-22s %s\n", "timestamp", "process", "verdict", "captured", "message");
         }
 
+        NSPredicate *streamPredicate = [FMALiveLogStream streamPredicateForProcessName:@"FindMyAlertDaemon"];
         FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:config];
         NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
         NSInteger triggers = 0;
+        NSInteger mismatches = 0;
         for (NSDictionary *record in events) {
             NSString *process = record[@"process"] ?: @"";
             NSString *message = record[@"message"] ?: @"";
@@ -117,7 +146,11 @@ int main(int argc, const char *argv[]) {
             NSString *verdict = nil;
             NSString *detail = @"";
 
-            if (![FMALiveLogStream isRelevantEventProcess:process message:message]) {
+            BOOL admittedByStream = [streamPredicate evaluateWithObject:@{
+                @"process": process,
+                @"subsystem": subsystem
+            }];
+            if (!admittedByStream || ![FMALiveLogStream isRelevantEventProcess:process message:message]) {
                 verdict = @"filtered";
             } else {
                 FMADetectionResult *result = [engine processLogEventWithProcess:process
@@ -140,14 +173,21 @@ int main(int argc, const char *argv[]) {
             }
             counts[verdict] = @([counts[verdict] integerValue] + 1);
 
-            if (!quiet) {
+            BOOL hasCapturedVerdict = (capturedVerdict.length > 0 && ![capturedVerdict isEqualToString:@"-"]);
+            BOOL changed = hasCapturedVerdict && ![verdict isEqualToString:capturedVerdict];
+            if (changed) {
+                mismatches += 1;
+            }
+
+            if (!quiet && (!diffOnly || changed)) {
                 printf("%-26s %-14s %-22s %-22s %s%s\n",
                        storedTimestamp.UTF8String, process.UTF8String, verdict.UTF8String,
                        capturedVerdict.UTF8String, PreviewMessage(message).UTF8String, detail.UTF8String);
             }
         }
 
-        printf("\nsummary: %lu events, %ld triggered\n", (unsigned long)events.count, (long)triggers);
+        printf("\nsummary: %lu events, %ld triggered, %ld changed\n",
+               (unsigned long)events.count, (long)triggers, (long)mismatches);
         for (NSString *key in [[counts allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
             printf("  %-24s %ld\n", key.UTF8String, (long)[counts[key] integerValue]);
         }
