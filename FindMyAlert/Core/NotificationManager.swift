@@ -8,10 +8,17 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     @Published var authorizationStatus: UNAuthorizationStatus = .notDetermined
     @Published var lastTestStatusMessage: String = ""
 
-    private var lastFallbackEventId: String = ""
+    private static let deliveredFallbackIdsKey = "com.findmyalert.deliveredFallbackEventIds"
+    private static let maxStoredFallbackIds = 200
+    private var deliveredFallbackEventIds: [String] = []
+    private var deliveredFallbackEventIdSet: Set<String> = []
 
     override private init() {
         super.init()
+        if let saved = UserDefaults.standard.stringArray(forKey: Self.deliveredFallbackIdsKey) {
+            deliveredFallbackEventIds = Array(saved.suffix(Self.maxStoredFallbackIds))
+            deliveredFallbackEventIdSet = Set(deliveredFallbackEventIds)
+        }
         UNUserNotificationCenter.current().delegate = self
         refreshAuthorizationStatus()
     }
@@ -64,19 +71,39 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         }
     }
 
-    func deliverFallbackIfNeeded(forLatestEvent event: AlertEvent, config: AlertConfig) {
-        guard !event.deliverySuccess, event.id != lastFallbackEventId else { return }
-        if let date = event.parsedDate, abs(date.timeIntervalSinceNow) > 60 {
-            return
+    func deliverFallbacksIfNeeded(forEvents events: [AlertEvent], config: AlertConfig) {
+        // `events` is ordered newest-first; scan recent failed deliveries and relay every
+        // undelivered event within the 60 s window in chronological order so back-to-back failures
+        // do not silently drop the older alert.
+        let now = Date()
+        var pending: [AlertEvent] = []
+        for event in events {
+            if let date = event.parsedDate, abs(now.timeIntervalSince(date)) > 60 {
+                continue
+            }
+            guard !event.deliverySuccess, !deliveredFallbackEventIdSet.contains(event.id) else {
+                continue
+            }
+            pending.append(event)
         }
-        lastFallbackEventId = event.id
-        sendLocalNotification(
-            title: event.deliveredTitle,
-            subtitle: event.deliveredSubtitle ?? "",
-            body: event.deliveredBody,
-            soundEnabled: config.soundEnabled,
-            timeSensitive: config.timeSensitive
-        )
+        guard !pending.isEmpty else { return }
+
+        for event in pending.reversed() {
+            deliveredFallbackEventIds.append(event.id)
+            deliveredFallbackEventIdSet.insert(event.id)
+            sendLocalNotification(
+                title: event.deliveredTitle,
+                subtitle: event.deliveredSubtitle ?? "",
+                body: event.deliveredBody,
+                soundEnabled: config.soundEnabled,
+                timeSensitive: config.timeSensitive
+            )
+        }
+        if deliveredFallbackEventIds.count > Self.maxStoredFallbackIds {
+            deliveredFallbackEventIds = Array(deliveredFallbackEventIds.suffix(Self.maxStoredFallbackIds))
+            deliveredFallbackEventIdSet = Set(deliveredFallbackEventIds)
+        }
+        UserDefaults.standard.set(deliveredFallbackEventIds, forKey: Self.deliveredFallbackIdsKey)
     }
 
     private func sendLocalNotification(title: String,

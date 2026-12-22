@@ -1413,6 +1413,100 @@ static void testNotificationTypeSwitches(void) {
                "The switch keys are written back to the config dictionary");
 }
 
+static void testExtraKeywordsRulesAndSuppression(void) {
+    NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:1700031000];
+
+    // 1. extraKeywords on findmydeviced must still obey self-open foreground suppression
+    // (only built-in remote locate commands bypass it).
+    FMAConfig *cfg = [FMAConfig defaultConfig];
+    cfg.sensitivity = FMASensitivityBalanced;
+    cfg.ignoreSelfFindMy = YES;
+    cfg.cooldownSeconds = 0;
+    cfg.extraKeywords = @[@"customProbe", @"CLConnection"];
+    FMADetectionEngine *engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"ProcessWorkspace"
+                               message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                             timestamp:t0];
+
+    FMADetectionResult *suppressed = [engine processLogEventWithProcess:@"findmydeviced"
+                                                              subsystem:@"com.apple.icloud.findmydeviced"
+                                                               category:@"_"
+                                                                message:@"routine customProbe line"
+                                                              timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(suppressed != nil && !suppressed.triggered,
+               "extraKeywords hit on findmydeviced is suppressed while FindMy is foreground");
+    assertTrue([suppressed.verdict isEqualToString:@"suppressed-self-open"],
+               "extraKeywords foreground suppression uses suppressed-self-open verdict");
+
+    // Built-in remote locate command still bypasses foreground suppression.
+    FMADetectionResult *builtIn = [engine processLogEventWithProcess:@"findmydeviced"
+                                                           subsystem:@"com.apple.icloud.findmydeviced"
+                                                            category:@"_"
+                                                             message:@"Using handler FMDCommandHandlerLocate for command type <private>"
+                                                           timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    assertTrue(builtIn != nil && builtIn.triggered,
+               "Built-in remote locate command still bypasses foreground suppression");
+
+    // Once FindMy leaves foreground and grace expires, extraKeywords triggers normally.
+    [engine processLogEventWithProcess:@"SpringBoard"
+                             subsystem:@"com.apple.FrontBoard"
+                              category:@"Process"
+                               message:@"[application<com.apple.findmy>:7727] Setting process visibility to: Unknown"
+                             timestamp:[t0 dateByAddingTimeInterval:3.0]];
+    FMADetectionResult *afterBg = [engine processLogEventWithProcess:@"findmydeviced"
+                                                           subsystem:@"com.apple.icloud.findmydeviced"
+                                                            category:@"_"
+                                                             message:@"routine customProbe line"
+                                                           timestamp:[t0 dateByAddingTimeInterval:10.0]];
+    assertTrue(afterBg != nil && afterBg.triggered,
+               "extraKeywords triggers on findmydeviced after leaving foreground");
+    assertTrue([afterBg.trackType isEqualToString:kFMATrackTypeDevice],
+               "extraKeywords on plain findmydeviced classifies findMyDevice");
+
+    // 2. extraKeywords bypasses internal location callback noise filtering.
+    FMADetectionResult *locHit = [engine processLogEventWithProcess:@"findmydeviced"
+                                                          subsystem:@"com.apple.locationd.Core"
+                                                           category:@"Client"
+                                                            message:@"CLConnection::sendMessage customProbe"
+                                                          timestamp:[t0 dateByAddingTimeInterval:12.0]];
+    assertTrue(locHit != nil && locHit.triggered,
+               "extraKeywords bypasses internal locationd/CLConnection noise filtering");
+
+    // 3. extraKeywords inside Secure Locations classifies findMyFriends and obeys self-open.
+    FMADetectionEngine *slEngine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+    [slEngine processLogEventWithProcess:@"SpringBoard"
+                               subsystem:@"com.apple.FrontBoard"
+                                category:@"ProcessWorkspace"
+                                 message:@"[application<com.apple.findmy>:7727] Workspace assertion state did change: ForegroundFocal (acquireAssertion = YES)."
+                               timestamp:t0];
+    FMADetectionResult *slSuppressed = [slEngine processLogEventWithProcess:@"findmydeviced"
+                                                                  subsystem:@"com.apple.icloud.findmydeviced"
+                                                                   category:@"secureLocations"
+                                                                    message:@"customProbe inside secureLocations"
+                                                                  timestamp:[t0 dateByAddingTimeInterval:1.0]];
+    assertTrue(slSuppressed != nil && !slSuppressed.triggered &&
+               [slSuppressed.verdict isEqualToString:@"suppressed-self-open"],
+               "extraKeywords inside secureLocations respects foreground suppression");
+
+    [slEngine processLogEventWithProcess:@"SpringBoard"
+                               subsystem:@"com.apple.FrontBoard"
+                                category:@"Process"
+                                 message:@"[application<com.apple.findmy>:7727] Setting process visibility to: Unknown"
+                               timestamp:[t0 dateByAddingTimeInterval:2.0]];
+    FMADetectionResult *slTriggered = [slEngine processLogEventWithProcess:@"findmydeviced"
+                                                                 subsystem:@"com.apple.icloud.findmydeviced"
+                                                                  category:@"secureLocations"
+                                                                   message:@"customProbe inside secureLocations"
+                                                                 timestamp:[t0 dateByAddingTimeInterval:10.0]];
+    assertTrue(slTriggered != nil && slTriggered.triggered,
+               "extraKeywords inside secureLocations triggers outside foreground");
+    assertTrue([slTriggered.trackType isEqualToString:kFMATrackTypeFriends],
+               "extraKeywords inside secureLocations classifies findMyFriends");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         testStrictBalancedSensitiveFindMyDevice();
@@ -1450,6 +1544,7 @@ int main(int argc, const char * argv[]) {
         testCaptureVerdicts();
         testLegacyConfigTextMigration();
         testNotificationTypeSwitches();
+        testExtraKeywordsRulesAndSuppression();
         printf("ALL DETECTION ENGINE TESTS PASSED\n");
     }
     return 0;

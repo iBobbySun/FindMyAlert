@@ -1,14 +1,26 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <math.h>
 #import <os/log.h>
 #import <pwd.h>
 #import <signal.h>
+#import <spawn.h>
+#import <string.h>
+#import <sys/file.h>
 #import <sys/stat.h>
 #import <unistd.h>
 #import "DetectionEngine.h"
 #import "LiveLogStream.h"
 #import "Notifier.h"
+
+#ifndef POSIX_SPAWN_SETSID
+#define POSIX_SPAWN_SETSID 0x0400
+#endif
+
+extern char **environ;
 
 #define FMA_MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT 6
 #define FMA_MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED 10
@@ -50,10 +62,11 @@ static const NSTimeInterval kFMACaptureBufferFlushIntervalSeconds = 5.0;
 @end
 
 static FMADaemonRuntime *gRuntime = nil;
+static int gDaemonLockFd = -1;
 
 // The state directory holds notification templates and the recorded events: the app (mobile)
 // and the root daemon need it, nothing else should reach it. The daemon may create it first, so
-// hand it to mobile and fall back to the old permissive mode only if that fails.
+// hand it to mobile and avoid falling back to world-writable permissions if chown fails.
 static void FMAEnsureStateDirectory(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:kFMAStateDir]) {
@@ -69,7 +82,57 @@ static void FMAEnsureStateDirectory(void) {
         chmod(kFMAStateDir.UTF8String, 0700);
         return;
     }
-    chmod(kFMAStateDir.UTF8String, 0777);
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR,
+                     "FindMyAlertDaemon chown(%{public}@, %u, %u) failed: %{public}s",
+                     kFMAStateDir, (unsigned)owner, (unsigned)group, strerror(errno));
+    chmod(kFMAStateDir.UTF8String, 0755);
+}
+
+// Acquire a non-blocking exclusive flock for the daemon lifetime so concurrent starts (for
+// example a slow launchd bootstrap racing with a direct spawn) cannot run two instances.
+static BOOL FMAAcquireSingleInstanceLock(void) {
+    int fd = open(kFMADaemonLockPath.UTF8String, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR,
+                         "FindMyAlertDaemon failed to open lock file %{public}@: %{public}s",
+                         kFMADaemonLockPath, strerror(errno));
+        return YES; // Best effort: do not refuse to start if the filesystem rejects lock creation.
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        close(fd);
+        if (err == EWOULDBLOCK || err == EAGAIN) {
+            return NO;
+        }
+        return YES;
+    }
+    gDaemonLockFd = fd;
+    return YES;
+}
+
+static void FMASpawnDetachedSystemAlert(const char *execPath, NSString *title, NSString *body) {
+    if (!execPath || execPath[0] == '\0') return;
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    char *argv[] = {
+        (char *)execPath,
+        "--show-alert",
+        (char *)(title ?: @"").UTF8String,
+        (char *)(body ?: @"").UTF8String,
+        NULL
+    };
+    pid_t childPid = 0;
+    posix_spawn(&childPid, execPath, &actions, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
 }
 
 static void FMARaiseJetsamPriority(void) {
@@ -101,9 +164,41 @@ static NSString *FMAISODateNowFractional(NSDate *date) {
 }
 
 static NSString *FMATruncatedMessage(NSString *message, NSUInteger maxLength) {
-    NSString *value = message ?: @"";
-    if (value.length <= maxLength) return value;
-    return [[value substringToIndex:maxLength] stringByAppendingString:@"…"];
+    return [FMANotifier truncateString:message maxLength:maxLength];
+}
+
+// Reads the header line of an existing capture.jsonl and returns its recorded captureUntil
+// timestamp (0 if unavailable). Used on startup so restarting the daemon while a previous
+// capture's captureUntil is still in the future never overwrites the existing capture file.
+static NSTimeInterval FMAReadExistingCaptureUntil(NSString *path) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return 0;
+    NSData *chunk = nil;
+    @try {
+        chunk = [fh readDataOfLength:8192];
+    } @catch (NSException *ex) {
+        chunk = nil;
+    } @finally {
+        [fh closeFile];
+    }
+    if (chunk.length == 0) return 0;
+    const uint8_t *bytes = (const uint8_t *)chunk.bytes;
+    NSUInteger lineLen = 0;
+    while (lineLen < chunk.length && bytes[lineLen] != '\n') {
+        lineLen += 1;
+    }
+    if (lineLen == 0) return 0;
+    NSData *firstLine = [chunk subdataWithRange:NSMakeRange(0, lineLen)];
+    id parsed = [NSJSONSerialization JSONObjectWithData:firstLine options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) return 0;
+    NSDictionary *header = (NSDictionary *)parsed;
+    if (![header[@"type"] isEqualToString:@"header"]) return 0;
+    id untilVal = header[@"captureUntil"];
+    if ([untilVal isKindOfClass:[NSNumber class]]) {
+        NSTimeInterval v = [(NSNumber *)untilVal doubleValue];
+        return v > 0 ? v : 0;
+    }
+    return 0;
 }
 
 static NSString *FMABundleVersion(void) {
@@ -122,6 +217,7 @@ static NSString *FMABundleVersion(void) {
         _stateQueue = dispatch_queue_create("com.findmyalert.daemon.state", DISPATCH_QUEUE_SERIAL);
         FMAConfig *cfg = [FMAConfig loadFromFile:kFMAConfigPath];
         _engine = [[FMADetectionEngine alloc] initWithConfig:cfg];
+        _captureHandledUntil = FMAReadExistingCaptureUntil(kFMACapturePath);
     }
     return self;
 }
@@ -214,7 +310,13 @@ static NSString *FMABundleVersion(void) {
     });
 }
 
-- (NSDictionary *)sendTestNotificationOnQueue {
+- (void)clearRawLogs {
+    dispatch_async(self.stateQueue, ^{
+        [FMANotifier clearRawLogsOnDisk];
+    });
+}
+
+- (NSDictionary *)sendTestNotificationOnQueueWithDetachedAlertExecPath:(nullable const char *)detachedAlertExecPath {
     FMAConfig *cfg = [FMAConfig loadFromFile:kFMAConfigPath];
     self.engine.config = cfg;
     NSString *title = nil;
@@ -228,10 +330,17 @@ static NSString *FMABundleVersion(void) {
                                   outTitle:&title
                                outSubtitle:&subtitle
                                    outBody:&body];
+    BOOL detachAlert = (detachedAlertExecPath != NULL && cfg.systemAlertFallback);
     NSDictionary *res = [FMANotifier deliverNotificationWithTitle:title
                                                          subtitle:subtitle
                                                              body:body
-                                                           config:cfg];
+                                                           config:cfg
+                                              suppressSystemAlert:detachAlert];
+    if (detachAlert) {
+        // Short-lived --test-notify processes exit immediately after printing JSON, which would
+        // tear down an in-process async CFUserNotificationDisplayAlert before SpringBoard shows it.
+        FMASpawnDetachedSystemAlert(detachedAlertExecPath, title, body);
+    }
     self.lastDeliveryResult = [res[@"success"] boolValue]
         ? @"ok"
         : (res[@"error"] ?: @"error");
@@ -244,17 +353,17 @@ static NSString *FMABundleVersion(void) {
     };
 }
 
-- (NSDictionary *)sendTestNotificationNow {
+- (NSDictionary *)sendTestNotificationNowWithExecPath:(nullable const char *)execPath {
     __block NSDictionary *out = nil;
     dispatch_sync(self.stateQueue, ^{
-        out = [self sendTestNotificationOnQueue];
+        out = [self sendTestNotificationOnQueueWithDetachedAlertExecPath:execPath];
     });
     return out ?: @{};
 }
 
 - (void)sendTestNotificationAsync {
     dispatch_async(self.stateQueue, ^{
-        [self sendTestNotificationOnQueue];
+        [self sendTestNotificationOnQueueWithDetachedAlertExecPath:NULL];
     });
 }
 
@@ -294,7 +403,8 @@ static NSString *FMABundleVersion(void) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSTimeInterval endsAt = self.engine.config.captureUntil;
     if (!self.captureActive) {
-        if (endsAt > now && endsAt != self.captureHandledUntil) {
+        BOOL alreadyHandled = (self.captureHandledUntil > 0 && fabs(endsAt - self.captureHandledUntil) < 0.5);
+        if (endsAt > now && !alreadyHandled) {
             [self startCaptureOnQueueWithEndsAt:endsAt];
         }
         return;
@@ -527,15 +637,23 @@ static NSString *FMABundleVersion(void) {
         });
     };
 
+    // Apply an already-configured captureUntil immediately on startup so filtered lines are
+    // captured from the very first event instead of waiting for a relevant event or heartbeat.
+    dispatch_sync(self.stateQueue, ^{
+        [self updateCaptureStateOnQueue];
+    });
+
     [self.logStream start];
 }
 
 - (void)stop {
+    // Stop the live stream synchronously before draining stateQueue so no in-flight stream
+    // callback can enqueue more events or recreate daemon.status.json during shutdown.
     [self.logStream stop];
     dispatch_sync(self.stateQueue, ^{
         [self stopCaptureOnQueueWithReason:@"shutdown"];
+        [FMANotifier flushRawLogs];
     });
-    [FMANotifier flushRawLogs];
     [self removePidFile];
     // A graceful stop leaves no live daemon behind; remove the status file so the App does not
     // keep showing stale snapshot fields (stream state, captureActive) for a dead process.
@@ -554,11 +672,20 @@ static void FMADarwinNotificationCallback(CFNotificationCenterRef center,
         [gRuntime reloadConfig];
     } else if ([notifName isEqualToString:kFMADarwinTestNotify]) {
         [gRuntime sendTestNotificationAsync];
+    } else if ([notifName isEqualToString:kFMADarwinClearRawLogs]) {
+        [gRuntime clearRawLogs];
     }
 }
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        if (argc > 1 && strcmp(argv[1], "--show-alert") == 0) {
+            NSString *title = (argc > 2) ? [NSString stringWithUTF8String:argv[2]] : @"";
+            NSString *body = (argc > 3) ? [NSString stringWithUTF8String:argv[3]] : @"";
+            [FMANotifier showSystemAlertFallbackSyncTitle:title ?: @"" body:body ?: @""];
+            return 0;
+        }
+
         FMAEnsureStateDirectory();
 
         if (argc > 1 && strcmp(argv[1], "--test-notify") == 0) {
@@ -566,12 +693,19 @@ int main(int argc, char *argv[]) {
             // This process exits immediately after printing the result; writing the shared
             // status snapshot would overwrite the live daemon's PID/stream state with our own.
             rt.suppressesStatusWrites = YES;
-            NSDictionary *out = [rt sendTestNotificationNow];
+            NSDictionary *out = [rt sendTestNotificationNowWithExecPath:argv[0]];
             NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
             if (json) {
                 NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
                 printf("%s\n", str.UTF8String);
             }
+            return 0;
+        }
+
+        if (!FMAAcquireSingleInstanceLock()) {
+            os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                             "FindMyAlertDaemon already running; exiting duplicate instance pid=%d", getpid());
+            // Exit 0 so launchd (KeepAlive SuccessfulExit=false) does not respawn the duplicate.
             return 0;
         }
 
@@ -591,6 +725,12 @@ int main(int argc, char *argv[]) {
                                             NULL,
                                             FMADarwinNotificationCallback,
                                             (__bridge CFStringRef)kFMADarwinTestNotify,
+                                            NULL,
+                                            CFNotificationSuspensionBehaviorDeliverImmediately);
+            CFNotificationCenterAddObserver(darwin,
+                                            NULL,
+                                            FMADarwinNotificationCallback,
+                                            (__bridge CFStringRef)kFMADarwinClearRawLogs,
                                             NULL,
                                             CFNotificationSuspensionBehaviorDeliverImmediately);
         }

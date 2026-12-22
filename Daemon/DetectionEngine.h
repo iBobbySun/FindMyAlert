@@ -8,12 +8,14 @@ FOUNDATION_EXPORT NSString * const kFMAEventsPath;
 FOUNDATION_EXPORT NSString * const kFMARawLogsPath;
 FOUNDATION_EXPORT NSString * const kFMACapturePath;
 FOUNDATION_EXPORT NSString * const kFMADaemonPidPath;
+FOUNDATION_EXPORT NSString * const kFMADaemonLockPath;
 FOUNDATION_EXPORT NSString * const kFMADaemonStatusPath;
 
 FOUNDATION_EXPORT NSString * const kFMABundleIdentifier;
 FOUNDATION_EXPORT NSString * const kFMADarwinConfigChanged;
 FOUNDATION_EXPORT NSString * const kFMADarwinEventPosted;
 FOUNDATION_EXPORT NSString * const kFMADarwinTestNotify;
+FOUNDATION_EXPORT NSString * const kFMADarwinClearRawLogs;
 
 FOUNDATION_EXPORT NSString * const kFMATrackTypeDevice;
 FOUNDATION_EXPORT NSString * const kFMATrackTypeFriends;

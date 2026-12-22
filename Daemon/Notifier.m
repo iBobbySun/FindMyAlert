@@ -111,7 +111,17 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
     CFNotificationCenterPostNotification(center, (__bridge CFStringRef)name, NULL, NULL, true);
 }
 
-+ (void)showSystemAlertFallbackTitle:(NSString *)title body:(NSString *)body {
++ (NSString *)truncateString:(nullable NSString *)message maxLength:(NSUInteger)maxLength {
+    NSString *value = message ?: @"";
+    if (value.length <= maxLength) return value;
+    // Avoid splitting UTF-16 surrogate pairs (emoji, CJK Extension B) or combining sequences:
+    // an unpaired surrogate causes NSJSONSerialization to fail and silently drop the record.
+    NSRange seqRange = [value rangeOfComposedCharacterSequenceAtIndex:maxLength];
+    NSUInteger cut = (seqRange.location < maxLength) ? seqRange.location : maxLength;
+    return [[value substringToIndex:cut] stringByAppendingString:@"…"];
+}
+
++ (void)showSystemAlertFallbackSyncTitle:(NSString *)title body:(NSString *)body {
     static FMACFUserNotificationDisplayAlertFn alertFn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -125,22 +135,26 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         message = @"新消息";
     }
 
+    CFOptionFlags flags = 0;
+    alertFn(30.0,
+            0, // kCFUserNotificationNoteAlertLevel
+            NULL,
+            NULL,
+            NULL,
+            header.length > 0 ? (__bridge CFStringRef)header : NULL,
+            message.length > 0 ? (__bridge CFStringRef)message : NULL,
+            CFSTR("知道了"),
+            NULL,
+            NULL,
+            &flags);
+}
+
++ (void)showSystemAlertFallbackTitle:(NSString *)title body:(NSString *)body {
     // CFUserNotificationCreate only builds the object; unless a run loop source or
     // CFUserNotificationDisplayAlert drives it, nothing is shown. DisplayAlert blocks until the
     // alert is answered or the timeout elapses, so it runs off the daemon queues.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        CFOptionFlags flags = 0;
-        alertFn(30.0,
-                0, // kCFUserNotificationNoteAlertLevel
-                NULL,
-                NULL,
-                NULL,
-                header.length > 0 ? (__bridge CFStringRef)header : NULL,
-                message.length > 0 ? (__bridge CFStringRef)message : NULL,
-                CFSTR("知道了"),
-                NULL,
-                NULL,
-                &flags);
+        [self showSystemAlertFallbackSyncTitle:title body:body];
     });
 }
 
@@ -148,6 +162,18 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
                                       subtitle:(NSString *)subtitle
                                           body:(NSString *)body
                                         config:(FMAConfig *)config {
+    return [self deliverNotificationWithTitle:title
+                                     subtitle:subtitle
+                                         body:body
+                                       config:config
+                          suppressSystemAlert:NO];
+}
+
++ (NSDictionary *)deliverNotificationWithTitle:(NSString *)title
+                                      subtitle:(NSString *)subtitle
+                                          body:(NSString *)body
+                                        config:(FMAConfig *)config
+                           suppressSystemAlert:(BOOL)suppressSystemAlert {
     // The completion handler runs on an arbitrary thread and may fire after the 2.5 s wait
     // below has already returned. Every write to the result lives under resultLock and only the
     // first decision wins, so a late callback can neither race with nor flip the reported result.
@@ -245,7 +271,7 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         finalError = errorMessage ?: @"";
     }
 
-    if (config.systemAlertFallback) {
+    if (config.systemAlertFallback && !suppressSystemAlert) {
         [self showSystemAlertFallbackTitle:title body:body];
     }
 
@@ -285,10 +311,7 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
                    category:(nullable NSString *)category
                     message:(nullable NSString *)message
                   timestamp:(nullable NSDate *)timestamp {
-    NSString *trimmedMsg = message ?: @"";
-    if (trimmedMsg.length > 500) {
-        trimmedMsg = [[trimmedMsg substringToIndex:500] stringByAppendingString:@"…"];
-    }
+    NSString *trimmedMsg = [self truncateString:message maxLength:500];
     NSDictionary *record = @{
         @"id": [NSUUID UUID].UUIDString,
         @"timestamp": FMAISODateString(timestamp ?: [NSDate date]),
@@ -335,6 +358,19 @@ static void FMATrimJSONLinesFileBySize(NSString *path, unsigned long long maxByt
         [data appendData:line];
     }
     FMAAppendData(kFMARawLogsPath, data);
+}
+
++ (void)discardRawLogBuffer {
+    @synchronized (self) {
+        gFMARawLogBuffer = [NSMutableArray array];
+        gFMARawLogFlushTime = nil;
+    }
+}
+
++ (void)clearRawLogsOnDisk {
+    [self discardRawLogBuffer];
+    [@"" writeToFile:kFMARawLogsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    FMAEnsureFileAppReadable(kFMARawLogsPath);
 }
 
 + (void)trimRawLogsIfNeeded {

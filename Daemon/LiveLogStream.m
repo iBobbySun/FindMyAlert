@@ -108,10 +108,12 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
     return NO;
 }
 
+static void *kFMAStreamQueueSpecificKey = &kFMAStreamQueueSpecificKey;
+
 @interface FMALiveLogStream ()
-@property (nonatomic, assign, readwrite) BOOL isActive;
-@property (nonatomic, assign, readwrite) uint64_t receivedEventCount;
-@property (nonatomic, assign, readwrite) uint64_t droppedEventCount;
+@property (atomic, assign, readwrite) BOOL isActive;
+@property (atomic, assign, readwrite) uint64_t receivedEventCount;
+@property (atomic, assign, readwrite) uint64_t droppedEventCount;
 @property (nonatomic, assign) BOOL shouldRun;
 @property (nonatomic, assign) BOOL includeDebugLogs;
 @property (nonatomic, assign) NSTimeInterval retryDelay;
@@ -167,6 +169,7 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
         _statusCallback = [statusCallback copy];
         _retryDelay = 2.0;
         _streamQueue = dispatch_queue_create("com.findmyalert.logstream", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(_streamQueue, kFMAStreamQueueSpecificKey, kFMAStreamQueueSpecificKey, NULL);
     }
     return self;
 }
@@ -198,10 +201,17 @@ static BOOL FMAMessageFilterPasses(FMAMessageFilterKind kind, NSString *message)
 }
 
 - (void)stop {
-    dispatch_async(self.streamQueue, ^{
+    void (^teardownBlock)(void) = ^{
         self.shouldRun = NO;
         [self teardownStreamOnQueueNotify:YES];
-    });
+    };
+    if (dispatch_get_specific(kFMAStreamQueueSpecificKey) != NULL) {
+        teardownBlock();
+    } else {
+        // Synchronous teardown guarantees no in-flight eventCallback can dispatch onto the
+        // daemon's stateQueue after stop returns.
+        dispatch_sync(self.streamQueue, teardownBlock);
+    }
 }
 
 - (void)restartWithIncludeDebugLogs:(BOOL)includeDebugLogs {

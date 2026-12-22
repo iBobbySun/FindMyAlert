@@ -59,6 +59,7 @@ xcrun --sdk iphoneos clang \
     -fobjc-arc \
     -Wall -Werror -O2 \
     -framework Foundation \
+    -framework CoreFoundation \
     "$ROOT_DIR/RootHelper/main.m" \
     -o "$STAGE_APP/FindMyAlertRootHelper"
 

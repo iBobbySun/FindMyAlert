@@ -14,7 +14,9 @@ extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t * __restrict, 
 extern int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t * __restrict, uid_t);
 extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t * __restrict, uid_t);
 
-static const NSTimeInterval kFMASpawnTimeoutSeconds = 15.0;
+// Must exceed the worst-case RootHelper workflow (serial launchctl calls + 6 s stop grace +
+// launchd start poll) so the App does not SIGKILL the helper mid-operation.
+static const NSTimeInterval kFMASpawnTimeoutSeconds = 30.0;
 
 int fmaSpawnRoot(NSString *path, NSArray<NSString *> *args, NSString * _Nullable * _Nullable stdOut, NSString * _Nullable * _Nullable stdErr) {
     NSMutableArray<NSString *> *argsM = args ? [args mutableCopy] : [NSMutableArray array];
@@ -180,8 +182,9 @@ int fmaSpawnRoot(NSString *path, NSArray<NSString *> *args, NSString * _Nullable
     }
 
     if (timedOut) {
-        const char *msg = "\n[timeout after 15s]";
-        [errData appendBytes:msg length:strlen(msg)];
+        NSString *msg = [NSString stringWithFormat:@"\n[timeout after %ds]", (int)kFMASpawnTimeoutSeconds];
+        const char *cMsg = msg.UTF8String;
+        if (cMsg) [errData appendBytes:cMsg length:strlen(cMsg)];
     }
 
     if (stdOut) {

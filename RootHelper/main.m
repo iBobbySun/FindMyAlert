@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <poll.h>
@@ -23,10 +24,14 @@ static NSString * const kFMARawLogsPath = @"/var/mobile/Library/Preferences/Find
 static NSString * const kFMADaemonStatusPath = @"/var/mobile/Library/Preferences/FindMyAlert/daemon.status.json";
 static NSString * const kFMADaemonLabel = @"com.findmyalert.daemon";
 static NSString * const kFMADaemonExecName = @"FindMyAlertDaemon";
+static NSString * const kFMADarwinClearRawLogs = @"com.findmyalert.app.clearRawLogs";
 
 static const size_t kFMAMaxDaemonLogBytes = 512 * 1024;
 static const size_t kFMADaemonLogKeepBytes = 64 * 1024;
-static const NSTimeInterval kFMASyncToolTimeoutSeconds = 15.0;
+// Keep each sync tool timeout well below the App's 30 s outer timeout (TSUtil.m) so serial
+// launchctl calls plus the 6 s stop grace period fit inside the outer budget.
+static const NSTimeInterval kFMASyncToolTimeoutSeconds = 6.0;
+static const NSTimeInterval kFMATestNotifyTimeoutSeconds = 10.0;
 // A graceful stop has to outlast the daemon's stateQueue, where a notification submission can
 // block up to 2.5 s and further event blocks may already be queued behind it.
 static const int kFMAStopGracePolls = 60; // 60 * 100 ms = 6 s
@@ -50,7 +55,9 @@ static void FMAEnsureStateDir(void) {
         chmod(kFMAStateDir.UTF8String, 0700);
         return;
     }
-    chmod(kFMAStateDir.UTF8String, 0777);
+    fprintf(stderr, "FindMyAlertRootHelper: chown(%s, %u, %u) failed: %s\n",
+            kFMAStateDir.UTF8String, (unsigned)owner, (unsigned)group, strerror(errno));
+    chmod(kFMAStateDir.UTF8String, 0755);
 }
 
 static void FMAPrintJSON(NSDictionary *dict) {
@@ -75,11 +82,9 @@ static int FMAGetMaxArgSize(void) {
     return maxArgSize;
 }
 
-static NSString * _Nullable FMAProcessExecNameForPidWithMaxArg(pid_t pid, int maxArgSize) {
-    if (pid <= 1 || maxArgSize <= (int)sizeof(int)) return nil;
-    size_t argLen = (size_t)maxArgSize;
-    char *buf = malloc(argLen);
-    if (!buf) return nil;
+static NSString * _Nullable FMAProcessExecNameForPidWithBuffer(pid_t pid, char *buf, size_t maxArgSize) {
+    if (pid <= 1 || !buf || maxArgSize <= sizeof(int)) return nil;
+    size_t argLen = maxArgSize;
 
     NSString *execName = nil;
     if (sysctl((int[]){ CTL_KERN, KERN_PROCARGS2, pid }, 3, buf, &argLen, NULL, 0) == 0 && argLen > sizeof(int)) {
@@ -91,12 +96,17 @@ static NSString * _Nullable FMAProcessExecNameForPidWithMaxArg(pid_t pid, int ma
             execName = path.lastPathComponent;
         }
     }
-    free(buf);
     return execName;
 }
 
 static NSString * _Nullable FMAProcessExecNameForPid(pid_t pid) {
-    return FMAProcessExecNameForPidWithMaxArg(pid, FMAGetMaxArgSize());
+    int maxArgSize = FMAGetMaxArgSize();
+    if (maxArgSize <= (int)sizeof(int)) return nil;
+    char *buf = malloc((size_t)maxArgSize);
+    if (!buf) return nil;
+    NSString *execName = FMAProcessExecNameForPidWithBuffer(pid, buf, (size_t)maxArgSize);
+    free(buf);
+    return execName;
 }
 
 static BOOL FMAIsProcessMatchingName(pid_t pid, NSString *execName) {
@@ -114,6 +124,7 @@ static pid_t FMAReadDaemonPid(void) {
 }
 
 static void FMAEnumerateMatchingProcesses(NSString *execName, void (^block)(pid_t pid)) {
+    if (execName.length == 0) return;
     int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
     size_t length = 0;
     if (sysctl(mib, 3, NULL, &length, NULL, 0) < 0 || length == 0) return;
@@ -125,15 +136,29 @@ static void FMAEnumerateMatchingProcesses(NSString *execName, void (^block)(pid_
     }
 
     int maxArgSize = FMAGetMaxArgSize();
+    char *argBuf = (maxArgSize > (int)sizeof(int)) ? malloc((size_t)maxArgSize) : NULL;
+    const char *targetCStr = execName.UTF8String;
+    size_t targetLen = targetCStr ? strlen(targetCStr) : 0;
+    // BSD p_comm is truncated to MAXCOMLEN (16 bytes); pre-filter by prefix before invoking the
+    // heavier KERN_PROCARGS2 sysctl for exact full-name confirmation.
+    size_t maxCommLen = sizeof(info[0].kp_proc.p_comm) - 1;
+    size_t commMatchLen = targetLen < maxCommLen ? targetLen : maxCommLen;
+
     int count = (int)(length / sizeof(struct kinfo_proc));
     for (int i = 0; i < count; i++) {
         pid_t pid = info[i].kp_proc.p_pid;
         if (pid <= 1) continue;
-        NSString *actual = FMAProcessExecNameForPidWithMaxArg(pid, maxArgSize);
+        if (commMatchLen > 0 && strncmp(info[i].kp_proc.p_comm, targetCStr, commMatchLen) != 0) {
+            continue;
+        }
+        NSString *actual = argBuf
+            ? FMAProcessExecNameForPidWithBuffer(pid, argBuf, (size_t)maxArgSize)
+            : FMAProcessExecNameForPid(pid);
         if (actual != nil && [actual isEqualToString:execName]) {
             block(pid);
         }
     }
+    free(argBuf);
     free(info);
 }
 
@@ -153,7 +178,7 @@ static pid_t FMAFindRunningDaemonPid(void) {
     return found;
 }
 
-static int FMARunSyncTool(NSString *execPath, NSArray<NSString *> *args, NSString * _Nullable * _Nullable stdOut, NSString * _Nullable * _Nullable stdErr) {
+static int FMARunSyncToolWithTimeout(NSString *execPath, NSArray<NSString *> *args, NSTimeInterval timeoutSeconds, NSString * _Nullable * _Nullable stdOut, NSString * _Nullable * _Nullable stdErr) {
     NSMutableArray<NSString *> *argvM = [NSMutableArray arrayWithObject:execPath];
     if (args) {
         [argvM addObjectsFromArray:args];
@@ -207,7 +232,7 @@ static int FMARunSyncTool(NSString *execPath, NSArray<NSString *> *args, NSStrin
     BOOL outOpen = YES;
     BOOL errOpen = YES;
     BOOL timedOut = NO;
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:kFMASyncToolTimeoutSeconds];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSeconds];
     uint8_t tmp[4096];
 
     while (outOpen || errOpen) {
@@ -283,22 +308,41 @@ static int FMARunSyncTool(NSString *execPath, NSArray<NSString *> *args, NSStrin
     close(outPipe[0]);
     close(errPipe[0]);
 
+    int status = 0;
     if (timedOut) {
         kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+    } else {
+        // Bound waitpid after pipe EOF as well: a child that closes stdio without exiting must not
+        // hang the helper indefinitely.
+        while (1) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w == -1 && errno != EINTR) break;
+            if ([deadline timeIntervalSinceNow] <= 0) {
+                timedOut = YES;
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+                break;
+            }
+            usleep(20000);
+        }
     }
 
-    int status = 0;
-    while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
-
     if (timedOut) {
-        const char *msg = "\n[timeout after 15s]";
-        [errBuf appendBytes:msg length:strlen(msg)];
+        NSString *msg = [NSString stringWithFormat:@"\n[timeout after %ds]", (int)timeoutSeconds];
+        const char *cMsg = msg.UTF8String;
+        if (cMsg) [errBuf appendBytes:cMsg length:strlen(cMsg)];
     }
 
     if (stdOut) *stdOut = [[NSString alloc] initWithData:outBuf encoding:NSUTF8StringEncoding] ?: @"";
     if (stdErr) *stdErr = [[NSString alloc] initWithData:errBuf encoding:NSUTF8StringEncoding] ?: @"";
     if (timedOut) return -2;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int FMARunSyncTool(NSString *execPath, NSArray<NSString *> *args, NSString * _Nullable * _Nullable stdOut, NSString * _Nullable * _Nullable stdErr) {
+    return FMARunSyncToolWithTimeout(execPath, args, kFMASyncToolTimeoutSeconds, stdOut, stdErr);
 }
 
 static NSString * _Nullable FMAFindRoothideJBRoot(void) {
@@ -508,16 +552,27 @@ static int FMAStartDaemon(NSString *daemonPath) {
             // load/unload -w pair: -w persists a disabled state and breaks bootstrap on failure.
             FMARunSyncTool(launchctl, @[@"bootout", FMADaemonServiceTarget()], nil, nil);
             FMARunSyncTool(launchctl, @[@"enable", FMADaemonServiceTarget()], nil, nil);
-            FMARunSyncTool(launchctl, @[@"bootstrap", @"system", plistArg], nil, nil);
+            int bootRc = FMARunSyncTool(launchctl, @[@"bootstrap", @"system", plistArg], nil, nil);
 
             pid_t launchedPid = -1;
-            for (int i = 0; i < 30; i++) {
-                launchedPid = FMAFindRunningDaemonPid();
-                if (launchedPid > 1) break;
-                usleep(100000);
+            if (bootRc == 0) {
+                for (int i = 0; i < 50; i++) {
+                    launchedPid = FMAFindRunningDaemonPid();
+                    if (launchedPid > 1) break;
+                    usleep(100000);
+                }
             }
             if (launchedPid > 1) {
                 FMAPrintJSON(@{@"ok": @YES, @"pid": @(launchedPid), @"viaLaunchd": @YES, @"error": @""});
+                return 0;
+            }
+            // Do not fall through to direct posix_spawn while a launchd job remains registered:
+            // a throttled or slow launchd start would spawn a second daemon instance later.
+            FMARunSyncTool(launchctl, @[@"bootout", FMADaemonServiceTarget()], nil, nil);
+            FMARunSyncTool(launchctl, @[@"bootout", @"system", plistArg], nil, nil);
+            pid_t racePid = FMAFindRunningDaemonPid();
+            if (racePid > 1) {
+                FMAPrintJSON(@{@"ok": @YES, @"pid": @(racePid), @"viaLaunchd": @YES, @"error": @""});
                 return 0;
             }
         }
@@ -745,21 +800,39 @@ static int FMARoothideUninstall(void) {
     NSString *plistPath = FMALaunchDaemonPlistPath(jbroot);
     NSString *launchctl = FMAFindLaunchctl(jbroot);
 
-    // Remove the files first and boot out last: bootout can terminate the running
-    // daemon, and everything on disk must already be gone when it does.
-    [[NSFileManager defaultManager] removeItemAtPath:plistPath error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:FMAPersistentDaemonPath(jbroot) error:nil];
+    // Boot out while the plist is still on disk so the plist-path fallback works if service-target
+    // bootout fails, then stop any lingering process and remove the installed files.
     FMARunSyncTool(launchctl, @[@"bootout", FMADaemonServiceTarget()], nil, nil);
     FMARunSyncTool(launchctl, @[@"bootout", @"system", FMAJBrootArgumentPath(jbroot, plistPath)], nil, nil);
     int count = FMAStopDaemonInternal(NO);
+    [[NSFileManager defaultManager] removeItemAtPath:plistPath error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:FMAPersistentDaemonPath(jbroot) error:nil];
     FMAPrintJSON(@{@"ok": @YES, @"stoppedCount": @(count)});
     return 0;
+}
+
+static void FMAPostDarwinNotification(NSString *name) {
+    if (name.length == 0) return;
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+    if (!center) return;
+    CFNotificationCenterPostNotification(center, (__bridge CFStringRef)name, NULL, NULL, true);
 }
 
 static int FMAClearFile(NSString *path) {
     FMAEnsureStateDir();
     [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     chmod(path.UTF8String, 0644);
+    FMAPrintJSON(@{@"ok": @YES});
+    return 0;
+}
+
+static int FMAClearRawLogs(void) {
+    FMAEnsureStateDir();
+    [@"" writeToFile:kFMARawLogsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    chmod(kFMARawLogsPath.UTF8String, 0644);
+    // Notify any running daemon to drop its in-memory raw log buffer and re-truncate on stateQueue
+    // so buffered pre-clear lines are never flushed back to disk.
+    FMAPostDarwinNotification(kFMADarwinClearRawLogs);
     FMAPrintJSON(@{@"ok": @YES});
     return 0;
 }
@@ -781,7 +854,7 @@ int main(int argc, char *argv[]) {
             return FMAStatus();
         } else if ([cmd isEqualToString:@"test-notify"]) {
             NSString *outStr = nil, *errStr = nil;
-            int rc = FMARunSyncTool(arg1, @[@"--test-notify"], &outStr, &errStr);
+            int rc = FMARunSyncToolWithTimeout(arg1, @[@"--test-notify"], kFMATestNotifyTimeoutSeconds, &outStr, &errStr);
             if (outStr.length > 0) {
                 printf("%s", outStr.UTF8String);
             } else {
@@ -797,7 +870,7 @@ int main(int argc, char *argv[]) {
         } else if ([cmd isEqualToString:@"clear-events"]) {
             return FMAClearFile(kFMAEventsPath);
         } else if ([cmd isEqualToString:@"clear-raw"]) {
-            return FMAClearFile(kFMARawLogsPath);
+            return FMAClearRawLogs();
         } else {
             FMAPrintJSON(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"Unknown command: %@", cmd]});
             return 1;

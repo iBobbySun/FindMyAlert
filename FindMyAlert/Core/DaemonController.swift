@@ -162,12 +162,12 @@ final class DaemonController: ObservableObject {
         }
     }
 
-    /// Relays a recently failed daemon delivery as a local notification. Called from the Darwin
+    /// Relays recently failed daemon deliveries as local notifications. Called from the Darwin
     /// observer, from polling and from app launch/foreground refresh: Darwin notifications are
     /// not queued for a suspended or exited App, so foregrounding must also trigger the relay.
     private func deliverPendingFallbackIfNeeded() {
-        guard let latest = events.first else { return }
-        NotificationManager.shared.deliverFallbackIfNeeded(forLatestEvent: latest, config: config)
+        guard !events.isEmpty else { return }
+        NotificationManager.shared.deliverFallbacksIfNeeded(forEvents: events, config: config)
     }
 
     private static func readStatusSnapshot() -> DaemonSnapshot? {
@@ -182,11 +182,32 @@ final class DaemonController: ObservableObject {
         let processID = pid_t(pid)
         guard kill(processID, 0) == 0 || errno == EPERM else { return false }
         // The PID may have been reused by an unrelated process after a crash or reboot; only
-        // count it as the daemon when the executable name matches (when it can be read).
+        // count it as the daemon when the executable name matches. KERN_PROCARGS2 requires root or
+        // matching UID and often returns EPERM from the mobile App against the root daemon, so
+        // fall back to KERN_PROC_PID (kp_proc.p_comm, truncated to MAXCOMLEN = 16 bytes) which is
+        // readable across UIDs.
         if let name = processExecutableName(pid: processID) {
             return name == "FindMyAlertDaemon"
         }
+        if let comm = processCommName(pid: processID) {
+            return comm == "FindMyAlertDaemon" || comm == "FindMyAlertDaemo"
+        }
         return true
+    }
+
+    /// Reads kp_proc.p_comm for a PID via KERN_PROC_PID (readable by non-root processes).
+    private static func processCommName(pid: pid_t) -> String? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        let rc = sysctl(&mib, 4, &info, &size, nil, 0)
+        guard rc == 0, size >= MemoryLayout<kinfo_proc>.size else { return nil }
+        return withUnsafePointer(to: &info.kp_proc.p_comm) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.kp_proc.p_comm)) { cStr in
+                let name = String(cString: cStr)
+                return name.isEmpty ? nil : name
+            }
+        }
     }
 
     /// Last path component of the executable for a PID via KERN_PROCARGS2, matching the check
